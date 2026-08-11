@@ -34,6 +34,7 @@
 #   leanman doctor [-C DIR]                 # what backend would be used, and why
 #   leanman version | -v | --version
 #   leanman help | -h | --help
+#   leanman <command> help                   # help for one subcommand
 #
 # `check` exit codes (the whole point — never guess from empty output):
 #   0   green   : no error, no sorry
@@ -57,7 +58,7 @@
 
 set -u
 
-LEANMAN_VERSION="1.0.1"
+LEANMAN_VERSION="1.0.2"
 
 LEANMAN_HOME="${LEANMAN_HOME:-/tmp/leanman-$(id -u)}"
 LEANMAN_TIMEOUT="${LEANMAN_TIMEOUT:-300}"
@@ -681,10 +682,110 @@ usage_long() {
   awk 'NR==1 {next} /^#/ {sub(/^# ?/, ""); print; next} {exit}' "$0"
 }
 
+usage_subcommand() {
+  case "$1" in
+    setup)
+      printf '%s\n' \
+        'Usage: leanman setup [-C PROJECT] [--no-build] [--no-default | --set-default]' \
+        '' \
+        'Build and prepare a Lean project, cache its Lean environment, and' \
+        'record it as the default project for later checks.' \
+        '' \
+        'Options:' \
+        '  -C, --project PROJECT  Select the Lean project' \
+        '      --no-build        Skip lake build' \
+        '      --no-default      Do not change the recorded default project' \
+        '      --set-default     Replace a different recorded default project' \
+        '  help, -h, --help      Show this help'
+      ;;
+    check)
+      printf '%s\n' \
+        'Usage: leanman check [-m MEMO] [-C PROJECT] [--backend auto|kimina|lean] [--json] FILE.lean' \
+        '' \
+        'Check one Lean file under a shared project lock.' \
+        '' \
+        'Options:' \
+        '  -m, --memo MEMO       Label the job in leanman ps' \
+        '  -C, --project PROJECT  Select the Lean project' \
+        '      --backend BACKEND  Use auto, kimina, or lean (default: auto)' \
+        '      --json             Print machine-readable result JSON' \
+        '  help, -h, --help       Show this help' \
+        '' \
+        'Exit codes: 0 green, 1 sorry, 2 error, 3 infrastructure/usage,' \
+        '            124 timeout, 130/137/143 killed.'
+      ;;
+    build)
+      printf '%s\n' \
+        'Usage: leanman build [-m MEMO] [-C PROJECT] [LAKE-BUILD-ARGS...]' \
+        '' \
+        'Run lake build under an exclusive project lock.' \
+        '' \
+        'Options:' \
+        '  -m, --memo MEMO       Label the job in leanman ps' \
+        '  -C, --project PROJECT  Select the Lean project' \
+        '  help, -h, --help       Show this help' \
+        '' \
+        'Other arguments are passed to lake build.'
+      ;;
+    ps)
+      printf '%s\n' \
+        'Usage: leanman ps' \
+        '' \
+        'List all running leanman jobs.' \
+        '' \
+        '  help, -h, --help  Show this help'
+      ;;
+    kill)
+      printf '%s\n' \
+        'Usage: leanman kill LEANMAN-ID' \
+        '       leanman kill --all' \
+        '       leanman kill' \
+        '' \
+        'Stop one job by leanman-id, all jobs, or (with no argument) jobs for' \
+        'the current project.' \
+        '' \
+        '  help, -h, --help  Show this help'
+      ;;
+    doctor)
+      printf '%s\n' \
+        'Usage: leanman doctor [-C PROJECT]' \
+        '' \
+        'Report project, cache, sandbox, and backend diagnostics.' \
+        '' \
+        '  -C, --project PROJECT  Select the Lean project' \
+        '  help, -h, --help       Show this help'
+      ;;
+    version|-v|--version)
+      printf '%s\n' \
+        'Usage: leanman version' \
+        '' \
+        'Print the leanman version.' \
+        '' \
+        '  help, -h, --help  Show this help'
+      ;;
+    help|-h|--help)
+      printf '%s\n' \
+        'Usage: leanman help' \
+        '' \
+        'Show general leanman help.'
+      ;;
+    *) return 1 ;;
+  esac
+}
+
 # ---------------------------------------------------------------------------
 # dispatch
 # ---------------------------------------------------------------------------
 sub="${1:-}"; shift 2>/dev/null || true
+
+# Handle help before passing arguments to a subcommand. Without this,
+# `check help` treats "help" as a file and `build help` passes it to lake.
+case "${1:-}" in
+  help|-h|--help)
+    usage_subcommand "$sub" && exit 0
+    ;;
+esac
+
 case "$sub" in
   setup)  cmd_setup "$@" ;;
   check)  cmd_check "$@" ;;
