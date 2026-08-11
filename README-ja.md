@@ -12,36 +12,67 @@
 ## 解こうとしている問題
 
 複数エージェントが同時に Lean の証明を進めると、性質の違う 4 つの壁に当たります。
+各問題の直下に、leanman での解決法を示します。
 
-1. **`lake build` は並列にできない。** `.lake` に書き込むので、2 本走らせると
-   互いを壊します。しかし *検査* は何も書きません。「Lean を並列で走らせるな」で
-   一括りにするのではなく、両者を分けて扱う必要があります。
-2. **沈黙が曖昧。** `lean` は成功時に何も出力しません。そして途中で打ち切られた
-   ツール呼び出しも、やはり何も返しません。「出力なし＝証明できた」と読むエージェ
-   ントは、検証していない証明を報告することになります。
-3. **速い検査器はサンドボックスから届かない。** `codex:rescue` の shell は
-   `socket()` / `connect()` / `bind()` を seccomp で全面禁止されているため、
-   kimina-lean-server には何をやっても到達できません。curl も UNIX ドメイン
-   ソケットも中継プロセスもすべて不可です。
-4. **固まった検査を殺すのが危険。** `pkill -f lean` は、狙ったジョブと一緒に他の
-   エージェントの作業も巻き添えにします。
+1. **Q1. 同じ project への複数の `lake build` は並行実行できない。** 1 回の build
+   内部では独立した module を並列に処理できますが、別々の build process を 2 本
+   走らせると同じ `.lake` に書き込んで互いを壊します。kimina が並列化するのは検査
+   であって build ではなく、外部の build 同士を調停する機能もありません。
 
-## leanman がやること
+   - **A1. build は直列化し、検査だけを並列化する。** `leanman build` / `setup` は
+     排他ロック、`leanman check` は共有ロックを取ります。同じ project への build
+     同士、および build と check は同時に走らず、書き込みのない check 同士だけが
+     並走します。`setup` は排他ロック下で build した後、`LEAN_PATH` をキャッシュして
+     project を記録します。
 
-- `leanman setup` が唯一の直列ステップです。ライブラリをビルドし、`LEAN_PATH` を
-  キャッシュし、対応する kimina サーバを探し、そのプロジェクトを既定として記録
-  します。
-- `leanman check FILE.lean` が作業エージェント用です。どこからでも、並列に実行
-  できます。返るのは **0 green / 1 sorry / 2 error / 124 timeout** — 解釈が要る
-  沈黙ではなく、数値です。
-- kimina が到達可能で **かつ** そのプロジェクトを提供している場合だけ kimina
-  （約 0.2 秒）を選び、それ以外は `lean` 直呼び（約 1.3 秒、ネットワーク不要）に
-  落とします。サンドボックス内の作業エージェントは同じコマンドで同じ終了コードを
-  得ます。
-- `check` は共有ロック、`build` / `setup` は排他ロックを取ります。N 本の検査は
-  フルスピードで並走し、書きかけの olean を見ることはありません。
-- 全ジョブに **leanman-id** が付きます。`leanman ps` で一覧、
-  `leanman kill <id>` でどのディレクトリからでも 1 本だけ確実に殺せます。
+2. **Q2. Lean / Lake の終了コード 0 は、証明の完成を意味しない。** Lean はerrorが
+   なければ成功終了しますが、`sorry` はwarningなので既定では終了コード0になり得ます。
+   また、`lean` はgreenでも出力しないため、途中で打ち切られて出力がない場合と見た目
+   だけでは区別できません。`lake build --wfail` なら全warningを失敗にできますが、
+   `sorry` と無関係なwarningまで一括りになり、結果の種類も分かりません。
+
+   - **A2. `sorry` を分離し、backend間でverdictを統一する。** Lean / Lakeもerrorなら
+     nonzeroを返すので、「0だけを成功とする」こと自体はleanman固有ではありません。
+     `leanman check` の違いは **0 green（errorもsorryもない）/ 1 sorry / 2 error /
+     3 infra / 124 timeout / 130・137・143 killed** に分類し、direct `lean` とkiminaの
+     どちらでも同じ意味の終了コードと明示的なverdictを返すことです。
+
+3. **Q3. 固まった検査を安全に名指しで止められない。** `pkill -f lean` は、狙った
+   ジョブと一緒に他のエージェントや自分の shell まで巻き添えにします。手で `lean`
+   や curl を起動すると、manager が追跡できる handle も残りません。
+
+   - **A3. 全processをleanman-idで追跡する。** `leanman` が起動する process tree は
+     同じleanman-idを環境変数に持ちます。`leanman ps` はサンドボックス内から起動した
+     ジョブも一覧し、`leanman kill <leanman-id>` は一致するtreeだけを止めます。
+
+4. **Q4. 別project用のkiminaでも検査が成功し得る。** kiminaは1 instance = 1 project
+   なので、手動でendpointを選ぶと、別projectの環境に対して自信を持って間違った答え
+   が返る可能性があります。
+
+   - **A4. 選択したprojectとkiminaを自動で照合する。** `leanman check` は `-C`、
+     `LEANMAN_PROJECT`、proof file、現在位置、共有既定値の順にprojectを解決し、その
+     projectを提供するkiminaだけを `auto` の候補にします。一致しなければdirect
+     `lean`へ切り替えます（照合を省く強制指定 `LEANMAN_KIMINA_URL` は除く）。また
+     `setup` は、既存の共有既定値を `--set-default` なしで別projectへ変更することを
+     拒否します。
+
+## バックエンドの使い分け
+
+既定は `auto` です。通常は何も付けず、`leanman check` に到達可能性と project の一致を
+判定させます。短い断片や、収束すると分かっている証明の反復では、約 0.2 秒で返る
+kimina の速さが効きます。
+
+| 状況 | 指定 | 理由 |
+|---|---|---|
+| 通常の証明反復 | `auto` | kimina が到達可能で project も一致するときだけ選び、それ以外は `lean` に落とす |
+| 終わらない可能性がある証明 | `--backend lean` | timeout / kill で server の外に計算を残さない |
+| build 直後、kimina 再起動前 | `--backend lean` | disk 上の新しい `.olean` を使う |
+| サンドボックス内 | `auto` または `--backend lean` | `auto` でも `lean` に落ちる。backend を固定したければ明示する |
+| 一括実行で kimina の速度を前提にする | `--backend kimina` | 到達不能なら exit 3。黙って遅い `lean` に切り替わらない |
+
+また、エージェントには原則として毎回 `-C PROJECT` を渡します。共有の既定 project に
+依存しなければ、「検査は通ったが別 project の環境だった」という最も発見しにくい
+取り違えを避けられます。
 
 ## 設計メモ
 
