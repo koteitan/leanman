@@ -33,10 +33,16 @@ Several agents proving Lean lemmas at the same time hit four distinct walls.
   locate a matching kimina server, record the project as the default.
 - `leanman check FILE.lean` is what workers run, in parallel, from anywhere.
   It returns **0 green / 1 sorry / 2 error / 124 timeout** — a number, not a
-  silence to interpret.
-- It chooses **kimina** (~0.2s) when that server is reachable *and* serves this
-  exact project, otherwise a direct **`lean`** invocation (~1.3s) that needs no
-  network. A sandboxed worker runs the same command and gets the same codes.
+  silence to interpret. A sorry is recognised by the kind of Lean's message
+  (`hasSorry`, read from `lean --json`), not by the wording of the warning.
+- It picks the backend. On Lean 4.32 and newer that is **incr**: a direct
+  `lean` started from a cached snapshot of the state after the imports (~0.7s
+  with all of Mathlib imported, against ~3.1s without). On older toolchains it
+  is **kimina** (~0.2s) when that server is reachable *and* serves this exact
+  project, otherwise a plain direct **`lean`**. The direct backends need no
+  network, so a sandboxed worker runs the same command and gets the same codes.
+- A direct check is bounded in time (`LEANMAN_TIMEOUT`) and in memory
+  (`LEANMAN_MEMORY`); either limit stops the computation itself.
 - `check` takes a shared lock, `build`/`setup` an exclusive one, so N checks
   run at full speed and none can see half-written oleans.
 - Every job carries a **leanman-id**; `leanman ps` lists them and
@@ -63,7 +69,41 @@ environment produces confident, wrong answers, so leanman uses kimina only when
 the directories match, and silently prefers the slower, always-correct path
 otherwise.
 
+**Why some files are kept away from kimina.** kimina does not pass a file to
+Lean as written. It takes only the leading `import` lines as the header, so an
+import below a comment is rejected as misplaced; and it replaces every
+`import Mathlib.X` by `import Mathlib`, which fails without a message in a
+project that never built all of Mathlib. Both turn a green file into an error
+(measured against a running server). leanman recognises both shapes, checks
+such a file with `lean` instead, and refuses it under `--backend kimina`.
+
+**Why snapshots carry a manifest.** `lean --incr-load` starts a check from a
+state saved by `lean --incr-header-save`, and that state points into the oleans
+it was made from. Lean does not check that they are still the same files:
+after a rebuild that moved objects, loading the old snapshot crashed with
+SIGSEGV, and a smaller change can go unnoticed. So leanman records size, mtime
+and inode of every file a snapshot depends on and compares all of them before
+each load, under the shared lock that keeps a `leanman build` out. A snapshot
+that fails the comparison is rebuilt; a run that dies while using one, without
+blaming the file, is repeated without it.
+
+**Why incr is preferred to kimina.** kimina answers in ~0.2s where incr takes
+~0.7s, but a check inside the resident REPL cannot be timed out or killed (it
+keeps running and slows every other agent), and the REPL keeps the oleans it
+loaded until someone restarts it. incr is an ordinary process that reads the
+disk, so every limit applies and nothing can go stale. On a toolchain that has
+snapshots, `auto` therefore never uses kimina; `--backend kimina` still does.
+
 ## Measurements
+
+On a Lean 4.33 + Mathlib project, file starting with `import Mathlib`:
+
+| | plain `lean` | `incr` |
+|---|---|---|
+| one check | 3.1s | 0.7s |
+| 8 concurrent checks, wall time | 5.1s | 1.9s |
+| resident memory of the check | 6.7 GB | 2.4 GB |
+| creating the snapshot (once per header) | — | 12–15s, 313 MB |
 
 Taken on the pss-proof Lean project (Lean 4.30 + Mathlib), 28 cores / 31 GB:
 
@@ -77,11 +117,47 @@ Taken on the pss-proof Lean project (Lean 4.30 + Mathlib), 28 cores / 31 GB:
 | marginal memory per concurrent check | ~330 MB |
 | kimina probe failure inside the sandbox | 3ms |
 
+## Relationship to upstream Lean
+
+Compared against Lean 4.36.0-rc2 (November 2026). leanman uses what upstream
+has and supplies what it does not:
+
+| upstream | state | in leanman |
+|---|---|---|
+| `lean --json`, message kind `hasSorry` | since 4.8 / 4.15 | used for the verdict |
+| `lean -E hasSorry` | exit 1 for a sorry and for an error alike; exit 0 before 4.31 | cannot give a three-way verdict |
+| `lean -M` | enforced only at kernel check points | own watchdog on the resident set size |
+| wall-clock timeout | none (`-T` counts allocations) | `LEANMAN_TIMEOUT` |
+| `lean --incr-header-save` / `--incr-load` | 4.32, experimental, no validity check | the `incr` backend, with the validity check added |
+| a lock between `lake build`s | `lake.lock`, disabled since 2023 | shared / exclusive lock |
+| job handles, ps, kill | none | leanman-id |
+| `lake check`, `lake comparator` | 4.35: kernel replay and axiom audit of a whole project | a complement, for final acceptance |
+| [Lean Beam](https://github.com/leanprover/lean-beam), bundled from 4.36 | a resident language server for agents: goals, trying tactics in place | a complement, for editing files inside the project |
+
+Two of these are worth using next to leanman rather than instead of it.
+`leanman check` never looks at axioms, so a file that declares its own `axiom`
+is green; `lake check` is the tool that answers "proved, and from which
+axioms" for a whole project. Lean Beam serves the inner loop of one agent
+editing a file in the project tree; it does not give a verdict (its
+`save_ready` is true with a sorry left), needs the file inside the workspace,
+and its CLI needs loopback TCP, which a socket-less sandbox does not have.
+
+## Tests
+
+`tests/run.sh` builds a throwaway core-only project for every installed
+toolchain and runs the regression tests against it, in a private
+`LEANMAN_HOME`: verdicts, text and JSON output, timeout, memory limit, kill,
+and for the incr backend creation, reuse, concurrency, eviction, stale and
+damaged snapshots. The kimina client is driven against a small stub server,
+and a worker is simulated with bubblewrap (read-only project tree, no
+network). About half a minute per toolchain.
+
 ## Relationship to isbman
 
 [`isbman`](https://github.com/koteitan/isbman) is the same idea for
 Isabelle/HOL, and leanman borrows its id-based reaping wholesale. The
 differences come from Lean: no heap isolation is needed (a check writes
-nothing, so there is no store to isolate and no `gc` subcommand), and there are
-two backends instead of one because a resident REPL exists and is sometimes
-reachable.
+nothing into the project, so there is no store to isolate and no `gc`
+subcommand), and there is more than one backend because a resident REPL exists
+and is sometimes reachable, and because newer toolchains can start a check
+from a snapshot.

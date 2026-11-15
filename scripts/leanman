@@ -9,16 +9,23 @@
 #   * Each job prints a short "leanman-id" (leanman's own handle — NOT a PID).
 #     Kill it with `leanman kill <leanman-id>` from anywhere.
 #   * `leanman ps` lists every running job, globally.
-#   * `leanman check` picks a backend automatically: the kimina-lean-server
-#     HTTP REPL when it is reachable AND serves this project, otherwise a
-#     direct `lean` invocation. The direct path needs no network at all, so a
-#     sandboxed agent gets the same command and the same exit codes.
+#   * `leanman check` picks a backend automatically:
+#       incr    direct `lean`, started from a cached post-import snapshot
+#               (`lean --incr-load`, Lean >= 4.32). Chosen whenever the
+#               toolchain has it.
+#       kimina  the kimina-lean-server HTTP REPL, when it is reachable AND
+#               serves this project.
+#       lean    a plain direct `lean` invocation.
+#     incr and lean need no network at all, so a sandboxed agent gets the same
+#     command and the same exit codes.
 #
 # Why this is safe to run from N agents at once: a Lean *check* writes nothing
-# (verified: it succeeds with the project tree mounted read-only), so parallel
-# checks cannot corrupt each other. Only `lake build` writes, so `build` and
-# `setup` take an EXCLUSIVE lock while `check` takes a SHARED one — a check can
-# never observe half-written oleans.
+# into the project (verified: it succeeds with the project tree mounted
+# read-only), so parallel checks cannot corrupt each other. Only `lake build`
+# writes, so `build` and `setup` take an EXCLUSIVE lock while `check` takes a
+# SHARED one — a check can never observe half-written oleans. (The snapshots
+# of the incr backend go to LEANMAN_HOME, are published by an atomic rename,
+# and are compared against the oleans before every use.)
 #
 # How identification works: every process a job spawns inherits LEANMAN_*
 # environment variables. `ps`/`kill` scan /proc/<pid>/environ for the exact
@@ -47,13 +54,17 @@
 #   LEANMAN_HOME        state dir           (default: /tmp/leanman-<uid>)
 #   LEANMAN_TIMEOUT     check timeout secs  (default: 300)
 #   LEANMAN_BUILD_TIMEOUT                   (default: 3600)
-#   LEANMAN_BACKEND     auto|kimina|lean    (default: auto)
+#   LEANMAN_BACKEND     auto|incr|kimina|lean (default: auto)
 #   LEANMAN_KIMINA_URL  force this endpoint (skips project matching)
 #   LEANMAN_KIMINA_ENV  kimina .env to read (default: ~/proofs/pss-proof/kimina-lean-server/.env)
 #   LEANMAN_MEMO        default memo for -m
 #   LEANMAN_MEMORY      max resident memory of one lean check in MB; a watchdog
 #                       kills the check above it (default: 8192; 0 = no limit).
 #                       Does not apply to lake build.
+#   LEANMAN_SNAP_MAX    snapshots kept per project by the incr backend, least
+#                       recently used dropped first (default: 4)
+#   LEANMAN_SNAP_TIMEOUT  secs allowed for creating one snapshot; not charged
+#                       to LEANMAN_TIMEOUT (default: 120)
 #
 # State lives under LEANMAN_HOME, which defaults to /tmp because that is
 # writable from inside the codex sandbox while ~/.cache is not. Everything
@@ -68,7 +79,11 @@ LEANMAN_TIMEOUT="${LEANMAN_TIMEOUT:-300}"
 LEANMAN_BUILD_TIMEOUT="${LEANMAN_BUILD_TIMEOUT:-3600}"
 LEANMAN_BACKEND="${LEANMAN_BACKEND:-auto}"
 LEANMAN_MEMORY="${LEANMAN_MEMORY:-8192}"
+LEANMAN_SNAP_MAX="${LEANMAN_SNAP_MAX:-4}"
+LEANMAN_SNAP_TIMEOUT="${LEANMAN_SNAP_TIMEOUT:-120}"
 LEANMAN_KIMINA_ENV="${LEANMAN_KIMINA_ENV:-$HOME/proofs/pss-proof/kimina-lean-server/.env}"
+case "$LEANMAN_SNAP_MAX" in ""|*[!0-9]*) LEANMAN_SNAP_MAX=4 ;; esac
+case "$LEANMAN_SNAP_TIMEOUT" in ""|*[!0-9]*) LEANMAN_SNAP_TIMEOUT=120 ;; esac
 
 die() { printf 'leanman: %s\n' "$*" >&2; exit 3; }
 note() { printf 'leanman: %s\n' "$*" >&2; }
@@ -179,6 +194,49 @@ resolve_leanenv() {
   printf '%s\t%s\n' "$lp" "$lb"
 }
 
+# Echo what this lean binary can do, as words:
+#   json  `--json`: messages arrive as JSON, so a sorry is recognised by its
+#         message kind and not by its wording (Lean >= 4.8; the kind since 4.15)
+#   incr  `--incr-header-save` / `--incr-load`: start a check from a saved
+#         post-import state (Lean >= 4.32, marked experimental upstream)
+# Cached per project, keyed on the binary and its mtime: `lean --help` costs
+# ~10ms, and every check would otherwise pay it.
+lean_caps() {
+  local root="$1" lb="$2" pd key cached help caps=""
+  pd=$(proj_dir "$root")
+  key="$lb:$(stat -c '%Y' "$lb" 2>/dev/null)"
+  cached=$(cat "$pd/caps" 2>/dev/null || true)
+  if [ -n "$cached" ] && [ "${cached%%	*}" = "$key" ]; then
+    printf '%s\n' "${cached#*	}"; return 0
+  fi
+  help=$("$lb" --help 2>&1 || true)
+  case "$help" in *--json*) caps="json" ;; esac
+  case "$help" in
+    *--incr-load*) case "$help" in *--incr-header-save*) caps="$caps incr" ;; esac ;;
+  esac
+  caps="${caps# }"
+  printf '%s\t%s' "$key" "$caps" > "$pd/caps" 2>/dev/null || true
+  printf '%s\n' "$caps"
+}
+
+has_cap() { case " $1 " in *" $2 "*) return 0 ;; esac; return 1; }
+
+# Outer bound for a direct check. The runner applies LEANMAN_TIMEOUT to lean
+# itself, so the time spent creating a snapshot is never charged to the proof;
+# this is the backstop around the whole job. $1 = extra seconds to allow.
+hard_timeout() {
+  case "$LEANMAN_TIMEOUT" in
+    0) echo 0 ;;
+    ""|*[!0-9]*) echo "$LEANMAN_TIMEOUT" ;;
+    *) echo $((LEANMAN_TIMEOUT + $1 + 15)) ;;
+  esac
+}
+
+# Where the incr backend keeps this project's snapshots. Nothing has to clear
+# it after a build: a snapshot whose oleans changed is refused when it is next
+# looked at, and one whose oleans did not change is still good.
+snap_dir() { printf '%s/snap\n' "$(proj_dir "$1")"; }
+
 # ---------------------------------------------------------------------------
 # kimina discovery
 # ---------------------------------------------------------------------------
@@ -210,6 +268,42 @@ kimina_url_for() {
 # socket() is EPERM and this fails in ~3ms, so `auto` costs nothing there.
 kimina_alive() {
   curl -sS -m 3 -o /dev/null "${1%/api/check}/" 2>/dev/null
+}
+
+# Echo why kimina would misjudge this file, or nothing when it would not.
+# kimina does not hand the file to Lean as written (its server/split.py):
+#   * only the leading run of blank and `import ` lines counts as the header.
+#     An import below a comment stays in the body, where Lean rejects it with
+#     "invalid 'import' command" — a false error.
+#   * every `import Mathlib.X` line is replaced by one `import Mathlib`. In a
+#     project that never built all of Mathlib that header fails, kimina does
+#     not report it, and the body is then judged without Mathlib — again a
+#     false error (measured on pss-proof: `import Mathlib.Tactic` plus an
+#     `omega` proof is green on lean and "unexpected token" on kimina).
+# $1 = file, $2 = LEAN_PATH ("" when unknown: the Mathlib test is then skipped)
+kimina_misreads() {
+  local file="$1" lp="$2" kind d
+  kind=$(awk '
+    BEGIN { header = 1 }
+    {
+      line = $0; sub(/^[ \t]+/, "", line); sub(/[ \t\r]+$/, "", line)
+      if (header) {
+        if (line == "" || line ~ /^import /) { if (line ~ /^import Mathlib/) mathlib = 1; next }
+        header = 0
+      }
+      if (line ~ /^((public|private|meta)[ \t]+)*import([ \t]|$)/ || line ~ /^(module|prelude)[ \t]*(--.*)?$/)
+        late = 1
+    }
+    END { print (late ? "late" : (mathlib ? "mathlib" : "ok")) }' "$file" 2>/dev/null) || return 0
+  case "$kind" in
+    late)
+      echo "an import in it follows a comment or other text, and kimina only reads the leading import lines as the header" ;;
+    mathlib)
+      [ -n "$lp" ] || return 0
+      local IFS=:
+      for d in $lp; do [ -f "$d/Mathlib.olean" ] && return 0; done
+      echo "it imports Mathlib.*, which kimina rewrites to 'import Mathlib', and this project has not built all of Mathlib" ;;
+  esac
 }
 
 sandboxed() {
@@ -292,37 +386,449 @@ if resp.get("sorries") or any(
 sys.exit(0)'
 }
 
+# The direct backends: `lean` (plain) and `incr` (started from a snapshot).
+# One process tree does everything a direct check needs, so LEANMAN_TIMEOUT,
+# LEANMAN_MEMORY and `leanman kill` all stop the computation itself.
+# Prints the checker output and exits 0 / 1 / 2 / 124.
+#
+#   verdict  lean runs with --json and a sorry is recognised by its message
+#            kind (`hasSorry`) instead of by the wording of the warning. The
+#            text printed is rebuilt from the messages the way lean prints
+#            them, so the output reads the same as a bare `lean FILE`.
+#   limits   a watchdog polls lean's resident set size and its run time. lean's
+#            own -M is only checked inside the kernel, so it cannot stand in.
+#   incr     `lean --incr-header-save` writes the state after the imports to
+#            disk and `--incr-load` starts from it, skipping the import cost.
+#            Lean does NOT check that a snapshot still matches the oleans it
+#            points into: loading a stale one crashes (measured: SIGSEGV after
+#            a rebuild that moved objects) or silently reads other data. So
+#            every snapshot carries a manifest of the files it depends on
+#            (size, mtime, inode) and is used only while all are unchanged.
 run_lean() {
-  local file="$1" leanpath="$2" leanbin="$3" rc=0 out
-  # Memory watchdog: lean's own -M is not a hard limit, so poll the resident
-  # set size and kill the check when it passes LEANMAN_MEMORY MB (0 = off).
-  local tmp lpid rss memkill=0
-  tmp=$(mktemp "${LEANMAN_HOME}/leanout.XXXXXX")
-  LEAN_PATH="$leanpath" "$leanbin" "$file" > "$tmp" 2>&1 &
-  lpid=$!
-  if [ "${LEANMAN_MEMORY:-0}" != "0" ]; then
-    while kill -0 "$lpid" 2>/dev/null; do
-      rss=$(awk '/^VmRSS:/{print $2}' "/proc/$lpid/status" 2>/dev/null)
-      if [ -n "$rss" ] && [ "$rss" -gt $((LEANMAN_MEMORY * 1024)) ]; then
-        kill "$lpid" 2>/dev/null; memkill=1; break
-      fi
-      sleep 1
-    done
-  fi
-  wait "$lpid" || rc=$?
-  out=$(cat "$tmp"); rm -f "$tmp"
-  if [ "$memkill" -eq 1 ]; then
-    [ -n "$out" ] && printf '%s\n' "$out"
-    printf 'leanman: killed — lean used more than %s MB (LEANMAN_MEMORY)\n' "$LEANMAN_MEMORY"
-    return 2
-  fi
-  [ -n "$out" ] && printf '%s\n' "$out"
-  [ "$rc" -ne 0 ] && return 2
-  # Lean 4.30 writes: declaration uses `sorry`  (backticks). Older releases
-  # used 'sorry'. Match either — getting this wrong reports a sorry as green,
-  # which is the one failure mode this tool exists to prevent.
-  printf '%s' "$out" | grep -qE 'declaration uses .{0,2}sorry' && return 1
-  return 0
+  local file="$1" leanpath="$2" leanbin="$3" mode="${4:-lean}" caps="${5:-}" pd="${6:-}" stamp="${7:-}"
+  LEANMAN_R_FILE="$file" LEANMAN_R_LEANPATH="$leanpath" LEANMAN_R_LEANBIN="$leanbin" \
+  LEANMAN_R_MODE="$mode" LEANMAN_R_CAPS="$caps" LEANMAN_R_PD="$pd" LEANMAN_R_STAMP="$stamp" \
+  LEANMAN_R_HOME="$LEANMAN_HOME" LEANMAN_R_TIMEOUT="$LEANMAN_TIMEOUT" \
+  LEANMAN_R_MEMORY="$LEANMAN_MEMORY" LEANMAN_R_SNAP_MAX="$LEANMAN_SNAP_MAX" \
+  LEANMAN_R_SNAP_TIMEOUT="$LEANMAN_SNAP_TIMEOUT" python3 - <<'LEANMAN_PY'
+import fcntl, hashlib, json, os, re, shutil, subprocess, sys, time
+
+E = os.environ
+FILE, LEANBIN, LEANPATH = E["LEANMAN_R_FILE"], E["LEANMAN_R_LEANBIN"], E["LEANMAN_R_LEANPATH"]
+MODE, CAPS, STAMP = E["LEANMAN_R_MODE"], E["LEANMAN_R_CAPS"].split(), E["LEANMAN_R_STAMP"]
+JOB = E.get("LEANMAN_ID") or "pid%d" % os.getpid()
+RUN = os.path.join(E["LEANMAN_R_HOME"], "run")
+SNAPS = os.path.join(E["LEANMAN_R_PD"], "snap")
+CHILD_ENV = dict(E, LEAN_PATH=LEANPATH)
+RETRY_AFTER = 600          # seconds before a failed snapshot creation is tried again
+SLACK_NS = 50 * 10**6      # a dependency written this close to the start of a
+                           # creation may have been read before or after the write
+
+
+def seconds(text, default):
+    """A duration as timeout(1) takes it: a number with an optional s/m/h/d."""
+    m = re.fullmatch(r"\s*([0-9]*\.?[0-9]+)\s*([smhd]?)\s*", text or "")
+    if not m:
+        return default
+    return float(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+
+
+def integer(text, default):
+    try:
+        return int(text)
+    except (TypeError, ValueError):
+        return default
+
+
+TIMEOUT = seconds(E.get("LEANMAN_R_TIMEOUT"), 0)            # 0 = no limit
+MEM_KB = max(0, integer(E.get("LEANMAN_R_MEMORY"), 8192)) * 1024
+SNAP_MAX = max(1, integer(E.get("LEANMAN_R_SNAP_MAX"), 4))
+SNAP_TIMEOUT = seconds(E.get("LEANMAN_R_SNAP_TIMEOUT"), 120)
+
+
+# --- running lean under the watchdog ----------------------------------------
+def rss_kb(pid):
+    try:
+        with open("/proc/%d/status" % pid) as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
+def run_proc(args, timeout, mem_kb, tag):
+    """Run lean to the end, or stop it. Returns (rc, stdout, stderr, why);
+    why is None, "timeout" or "memory"."""
+    paths = [os.path.join(RUN, "%s.%s.%s" % (JOB, tag, ext)) for ext in ("out", "err")]
+    why = None
+    with open(paths[0], "wb") as fo, open(paths[1], "wb") as fe:
+        p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=fo, stderr=fe, env=CHILD_ENV)
+        t0, nap = time.monotonic(), 0.01
+        while True:
+            try:
+                p.wait(timeout=nap)      # returns the moment lean exits: no fixed delay
+                break
+            except subprocess.TimeoutExpired:
+                pass
+            if timeout > 0 and time.monotonic() - t0 > timeout:
+                why = "timeout"
+            elif mem_kb > 0 and rss_kb(p.pid) > mem_kb:
+                why = "memory"
+            if why:
+                p.terminate()
+                try:
+                    p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
+                break
+            nap = min(nap * 2, 0.25)
+    data = []
+    for path in paths:
+        with open(path, "rb") as f:
+            data.append(f.read())
+        os.unlink(path)
+    return p.returncode, data[0], data[1], why
+
+
+# --- reading lean's output ----------------------------------------------------
+def split_output(out):
+    """`lean --json` prints one JSON object per message. Anything else on
+    stdout is kept as a plain line, in place."""
+    items = []
+    for line in out.decode("utf-8", "replace").splitlines():
+        if line.startswith("{"):
+            try:
+                d = json.loads(line)
+            except ValueError:
+                d = None
+            if isinstance(d, dict) and "severity" in d and "data" in d:
+                items.append(d)
+                continue
+        items.append(line)
+    return items
+
+
+NAMED = "._namedError"     # lean tags a named error's kind as <name>._namedError
+
+
+def render(m):
+    """A message as lean prints it without --json (SerialMessage.toString)."""
+    s = str(m.get("data", ""))
+    if m.get("caption"):
+        s = "%s:\n%s" % (m["caption"], s)
+    sev = m.get("severity")
+    if sev in ("warning", "error"):
+        pos = m.get("pos") or {}
+        kind = str(m.get("kind") or "")
+        name = "(%s)" % kind[:-len(NAMED)] if kind.endswith(NAMED) else ""
+        s = "%s:%s:%s: %s%s: %s" % (
+            m.get("fileName", ""), pos.get("line", 0), pos.get("column", 0), sev, name, s)
+    return s if s.endswith("\n") else s + "\n"
+
+
+# Lean 4.30 writes: declaration uses `sorry` (backticks); older releases wrote
+# 'sorry'. With --json the kind decides and this is only the second line of
+# defence; without --json it is all there is.
+SORRY = re.compile(r"declaration uses .{0,2}sorry")
+
+
+def is_error(m):
+    return m.get("severity") == "error"
+
+
+def is_sorry(m):
+    return m.get("kind") == "hasSorry" or (
+        m.get("severity") == "warning" and SORRY.search(str(m.get("data", ""))) is not None)
+
+
+def judge(rc, msgs, text):
+    if rc != 0 or any(is_error(m) for m in msgs):
+        return 2
+    if "json" in CAPS:
+        return 1 if any(is_sorry(m) for m in msgs) else 0
+    return 1 if SORRY.search(text) else 0
+
+
+def check(snap):
+    args = [LEANBIN]
+    if "json" in CAPS:
+        args.append("--json")
+    if snap:
+        args += ["--incr-load", snap]
+    rc, out, err, why = run_proc(args + [FILE], TIMEOUT, MEM_KB, "check")
+    if "json" in CAPS:
+        items = split_output(out)
+    else:
+        items = out.decode("utf-8", "replace").splitlines()
+    return rc, items, err.decode("utf-8", "replace"), why
+
+
+# --- header snapshots -----------------------------------------------------------
+HEADER = re.compile(rb"\s*(module\b|prelude\b|((public|private|meta)\s+)*import\b)")
+
+
+def nesting(line, depth):
+    i = 0
+    while i < len(line) - 1:
+        two = line[i:i + 2]
+        if two == b"/-":
+            depth, i = depth + 1, i + 2
+        elif two == b"-/" and depth:
+            depth, i = depth - 1, i + 2
+        else:
+            i += 1
+    return depth
+
+
+def header_prefix(src):
+    """The file from its first byte to the end of its last header line (module /
+    prelude / import), comments in between included.
+
+    Lean reuses a snapshot only when the header syntax is identical *including
+    positions and leading comments*, so the snapshot is keyed on these exact
+    bytes. Getting the cut wrong can only cost speed, never correctness: lean
+    compares the real header itself and re-imports when it differs."""
+    end = pos = depth = 0
+    for line in src.splitlines(keepends=True):
+        start, pos = pos, pos + len(line)
+        body = line.strip()
+        if depth:
+            depth = nesting(line, depth)
+        elif not body or body.startswith(b"--"):
+            pass
+        elif body.startswith(b"/-"):
+            depth = nesting(line, 0)
+        elif HEADER.match(line):
+            end = start + len(line.rstrip())
+        else:
+            break
+    return src[:end]
+
+
+def snap_key(prefix):
+    st = os.stat(LEANBIN)
+    h = hashlib.sha256()
+    for part in (prefix, LEANBIN, "%d:%d" % (st.st_size, st.st_mtime_ns), LEANPATH, STAMP):
+        h.update(part if isinstance(part, bytes) else part.encode())
+        h.update(b"\0")
+    return h.hexdigest()[:20]
+
+
+def sig(path, base=""):
+    st = os.stat(os.path.join(base, path))       # an absolute path ignores base
+    return [path, st.st_size, st.st_mtime_ns, st.st_ino, st.st_dev]
+
+
+def dep_paths(deps_file):
+    """Every file named in lean's <snapshot>.deps (a JSON list of the olean
+    parts of each imported module)."""
+    found = []
+
+    def walk(x):
+        if isinstance(x, str):
+            found.append(x)
+        elif isinstance(x, list):
+            for y in x:
+                walk(y)
+        elif isinstance(x, dict):
+            for y in x.values():
+                walk(y)
+
+    with open(deps_file) as f:
+        walk(json.load(f))
+    return found
+
+
+def snap_valid(d):
+    """True while every file the snapshot points into is the very file it was
+    made from, and the snapshot itself is intact."""
+    try:
+        with open(os.path.join(d, "manifest.json")) as f:
+            files = json.load(f)["files"]
+        for path, size, mtime, ino, dev in files:
+            st = os.stat(path if path.startswith("/") else os.path.join(d, path))
+            if (st.st_size, st.st_mtime_ns, st.st_ino, st.st_dev) != (size, mtime, ino, dev):
+                return False
+        return bool(files)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def snap_create(d, key, prefix):
+    """Elaborate the header alone and save the state after its imports.
+    Returns True (published), False (failed) or None (inputs were changing)."""
+    tmp = os.path.join(SNAPS, ".tmp-%s-%s" % (key, JOB))
+    shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp)
+    try:
+        with open(os.path.join(tmp, "h.lean"), "wb") as f:
+            f.write(prefix + b"\n")
+        snap = os.path.join(tmp, "s.snap")
+        started = time.time_ns()
+        # Creation holds more than a check does (the imports plus the copy being
+        # written), so it gets twice the memory limit and its own time limit.
+        rc, _, _, why = run_proc(
+            [LEANBIN, "--incr-header-save", snap, os.path.join(tmp, "h.lean")],
+            SNAP_TIMEOUT, MEM_KB * 2, "snap")
+        if rc != 0 or why or not os.path.exists(snap):
+            return False
+        files = [sig(p) for p in dep_paths(snap + ".deps")]   # raises unless all are files
+        if not files:
+            return False
+        if any(e[2] >= started - SLACK_NS for e in files):
+            return None
+        files += [sig("s.snap", tmp), sig("s.snap.deps", tmp)]
+        with open(os.path.join(tmp, "manifest.json"), "w") as f:
+            json.dump({"files": files}, f)
+        os.rename(tmp, d)                  # publish in one step
+        return True
+    except (OSError, ValueError):
+        return os.path.isdir(d) and snap_valid(d)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def snap_evict(keep):
+    """Keep the SNAP_MAX most recently used snapshots of this project."""
+    live = []
+    for name in os.listdir(SNAPS):
+        path = os.path.join(SNAPS, name)
+        try:
+            if name.startswith(".tmp-"):
+                if time.time() - os.stat(path).st_mtime > 3600:
+                    shutil.rmtree(path, ignore_errors=True)      # left by a killed job
+            elif os.path.isdir(path):
+                live.append((os.stat(os.path.join(path, "manifest.json")).st_mtime, path))
+        except OSError:
+            pass
+    for _, path in sorted(live, reverse=True)[SNAP_MAX:]:
+        if path != keep:
+            shutil.rmtree(path, ignore_errors=True)
+
+
+def snapshot(prefix):
+    """Find or create the snapshot for this header. Returns (path, status):
+    hit / created use it; busy / failed run without one."""
+    os.makedirs(SNAPS, exist_ok=True)
+    key = snap_key(prefix)
+    d = os.path.join(SNAPS, key)
+    snap, manifest = os.path.join(d, "s.snap"), os.path.join(d, "manifest.json")
+    failed = os.path.join(SNAPS, key + ".failed")
+
+    def hit():
+        try:
+            os.utime(manifest)             # "used now", for snap_evict
+        except OSError:
+            pass
+        return snap, "hit"
+
+    def recently_failed():
+        try:
+            return time.time() - os.stat(failed).st_mtime < RETRY_AFTER
+        except OSError:
+            return False
+
+    if os.path.isdir(d) and snap_valid(d):
+        return hit()
+    if not os.path.isdir(d) and recently_failed():
+        return None, "failed"
+    lock = os.open(os.path.join(SNAPS, key + ".lock"), os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return None, "busy"            # someone is creating it; do not wait
+        if os.path.isdir(d):
+            if snap_valid(d):
+                return hit()               # published while we were looking
+            shutil.rmtree(d, ignore_errors=True)     # stale: a dependency changed
+        if recently_failed():
+            return None, "failed"
+        made = snap_create(d, key, prefix)
+        if made:
+            snap_evict(d)
+            return snap, "created"
+        if made is False:
+            with open(failed, "w") as f:
+                f.write("%d\n" % time.time())
+        return None, "failed"
+    finally:
+        os.close(lock)
+
+
+def fixed_addresses():
+    """Turn address-space randomisation off for the lean processes started from
+    here (the setting is inherited across exec; this process is unaffected).
+
+    A snapshot is stored for one base address. When a randomised mapping
+    already sits there, lean cannot map the file and relocates all of it
+    instead: measured on an `import Mathlib` snapshot, 0.45s when the address
+    is free against 1.2s when it is not, about every second run. Nothing is
+    given up: a Lean file can run arbitrary code through `#eval` anyway, so
+    this process was never a boundary that randomisation protected. Where the
+    call is refused (some sandboxes filter it) the check still works, slower."""
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        current = libc.personality(0xFFFFFFFF)
+        if current != -1:
+            libc.personality(current | 0x0040000)       # ADDR_NO_RANDOMIZE
+    except Exception:
+        pass
+
+
+# --- one check ----------------------------------------------------------------
+def main():
+    os.makedirs(RUN, exist_ok=True)
+    with open(FILE, "rb") as f:
+        src = f.read()
+    snap, status = None, "off"
+    if MODE == "incr":
+        fixed_addresses()
+        try:
+            snap, status = snapshot(header_prefix(src))
+        except OSError:
+            snap, status = None, "failed"      # e.g. state dir not writable: run plain
+
+    rc, items, err, why = check(snap)
+    msgs = [m for m in items if isinstance(m, dict)]
+    if snap and not why and rc != 0 and not any(is_error(m) for m in msgs):
+        # lean failed without blaming the file. A snapshot must never be the
+        # reason for a verdict: drop it and decide again from the oleans.
+        shutil.rmtree(os.path.dirname(snap), ignore_errors=True)
+        status = "retry"
+        rc, items, err, why = check(None)
+        msgs = [m for m in items if isinstance(m, dict)]
+
+    text = "".join(render(m) if isinstance(m, dict) else m + "\n" for m in items) + err
+    if text and not text.endswith("\n"):
+        text += "\n"
+    if why == "memory":
+        code = 2
+        text += "leanman: killed — lean used more than %s MB (LEANMAN_MEMORY)\n" % (MEM_KB // 1024)
+    elif why == "timeout":
+        code = 124
+    else:
+        code = judge(rc, msgs, text)
+        if code == 2 and not text.strip():
+            text = "leanman: lean exited with status %d without reporting an error\n" % rc
+
+    for name, body in (("status", status), ("meta", json.dumps({"snapshot": status, "messages": msgs}))):
+        try:
+            with open(os.path.join(RUN, "%s.%s" % (JOB, name)), "w") as f:
+                f.write(body)
+        except OSError:
+            pass
+    sys.stdout.buffer.write(text.encode("utf-8", "replace"))
+    sys.stdout.buffer.flush()
+    sys.exit(code)
+
+
+main()
+LEANMAN_PY
 }
 
 # ---------------------------------------------------------------------------
@@ -408,6 +914,11 @@ cmd_setup() {
   printf '  lean         %s\n' "$lb" >&2
   printf '  LEAN_PATH    cached (%s entries)\n' "$(printf '%s' "$lp" | tr ':' '\n' | grep -c . )" >&2
   printf '  kimina       %s\n' "${url:-not used (absent, unreachable, or serves another project)}" >&2
+  if has_cap "$(lean_caps "$root" "$lb")" incr; then
+    printf '  snapshots    supported -> checks use the incr backend\n' >&2
+  else
+    printf '  snapshots    not supported by this lean (the incr backend needs Lean >= 4.32)\n' >&2
+  fi
   printf '  default      %s\n' "$defstate" >&2
   if [ "$nodefault" -eq 1 ]; then
     printf '  fan out with leanman check -C %s FILE.lean  (-C is required: not the default)\n' "$root" >&2
@@ -434,7 +945,7 @@ cmd_check() {
       *) [ -z "$file" ] || die "check takes exactly one file"; file="$1"; shift ;;
     esac
   done
-  [ -n "$file" ] || die "usage: leanman check [-m MEMO] [-C PROJECT] [--backend auto|kimina|lean] [--json] FILE.lean"
+  [ -n "$file" ] || die "usage: leanman check [-m MEMO] [-C PROJECT] [--backend auto|incr|kimina|lean] [--json] FILE.lean"
   [ -r "$file" ] || die "cannot read '$file'"
   file=$(cd "$(dirname "$file")" && printf '%s/%s\n' "$(pwd)" "$(basename "$file")")
   memo=$(printf '%s' "$memo" | tr '\t\n' '  ')
@@ -444,42 +955,73 @@ cmd_check() {
   local pd; pd=$(proj_dir "$root")
 
   # --- pick a backend -------------------------------------------------------
-  local url="" lp="" lb="" chosen=""
   case "$backend" in
-    kimina|auto)
-      # Precedence: an explicit LEANMAN_KIMINA_URL always wins, then the
-      # endpoint `leanman setup` recorded for this project, then a fresh read
-      # of the kimina .env. (The cache must not shadow the env var — pointing
-      # at a different server has to take effect without re-running setup.)
-      if [ -n "${LEANMAN_KIMINA_URL:-}" ]; then
-        url="$LEANMAN_KIMINA_URL"
-      else
-        url=$(cat "$pd/kimina.url" 2>/dev/null || true)
-        [ -n "$url" ] || url=$(kimina_url_for "$root" || true)
-      fi
-      if [ -n "$url" ] && kimina_alive "$url"; then chosen=kimina; else url=""; fi
-      ;;
+    auto|incr|kimina|lean) ;;
+    *) die "unknown backend '$backend' (use: auto | incr | kimina | lean)" ;;
   esac
+  local url="" lp="" lb="" caps="" chosen="" env_pair=""
+  # The direct backends need LEAN_PATH and the lean binary. `auto` needs the
+  # binary too, to learn whether this toolchain can start from a snapshot, and
+  # kimina needs LEAN_PATH to tell whether it would misread this file.
+  if env_pair=$(resolve_leanenv "$root"); then
+    lp=${env_pair%%	*}; lb=${env_pair##*	}
+    [ -x "$lb" ] && caps=$(lean_caps "$root" "$lb")
+  fi
+  case "$backend" in
+    incr)
+      [ -n "$lb" ] || die "incr backend requested but LEAN_PATH is unresolvable (run 'leanman setup')"
+      [ -x "$lb" ] || die "lean binary not executable: $lb"
+      has_cap "$caps" incr || die "incr backend requested, but this toolchain's lean has no --incr-load (needs Lean >= 4.32)"
+      chosen=incr ;;
+    auto)
+      # A toolchain that can start from a snapshot never needs the resident
+      # REPL: incr is fast enough, and unlike kimina its checks can be timed
+      # out, killed and memory-limited, and it reads the oleans on disk.
+      has_cap "$caps" incr && chosen=incr ;;
+  esac
+  if [ -z "$chosen" ]; then
+    case "$backend" in
+      kimina|auto)
+        # Precedence: an explicit LEANMAN_KIMINA_URL always wins, then the
+        # endpoint `leanman setup` recorded for this project, then a fresh read
+        # of the kimina .env. (The cache must not shadow the env var — pointing
+        # at a different server has to take effect without re-running setup.)
+        if [ -n "${LEANMAN_KIMINA_URL:-}" ]; then
+          url="$LEANMAN_KIMINA_URL"
+        else
+          url=$(cat "$pd/kimina.url" 2>/dev/null || true)
+          [ -n "$url" ] || url=$(kimina_url_for "$root" || true)
+        fi
+        if [ -n "$url" ] && kimina_alive "$url"; then chosen=kimina; else url=""; fi
+        if [ "$chosen" = kimina ]; then
+          local misread; misread=$(kimina_misreads "$file" "$lp")
+          if [ -n "$misread" ]; then
+            [ "$backend" = kimina ] && die "kimina backend requested, but it would misjudge $(basename "$file"): $misread"
+            note "not using kimina for $(basename "$file"): $misread"
+            chosen=""; url=""
+          fi
+        fi
+        ;;
+    esac
+  fi
   if [ -z "$chosen" ]; then
     case "$backend" in
       kimina) die "kimina backend requested but unreachable for $root" ;;
     esac
-    local env_pair
-    env_pair=$(resolve_leanenv "$root") || die "no backend: kimina unreachable and LEAN_PATH unresolvable (run 'leanman setup')"
-    lp=${env_pair%%	*}; lb=${env_pair##*	}
+    [ -n "$lb" ] || die "no backend: kimina unreachable and LEAN_PATH unresolvable (run 'leanman setup')"
     [ -x "$lb" ] || die "lean binary not executable: $lb"
     chosen=lean
   fi
 
   # --- run it, tracked and killable ----------------------------------------
-  local id out rc=0 t0 t1
+  local id out rc=0 t0 t1 ms
   id=$(new_id)
   out="$LEANMAN_HOME/run/$id.out"
   mkdir -p "$LEANMAN_HOME/run" 2>/dev/null || true
   note "check started — leanman-id: $id  [$chosen]  $(basename "$file")"
   note "stop it with  ->  leanman kill $id"
 
-  t0=$(date +%s)
+  t0=$(date +%s%3N)
   trap 'echo >&2; note "interrupted -> killing leanman-id '"$id"'"; reap_id "'"$id"'"; exit 130' INT TERM
   if [ "$chosen" = kimina ]; then
     setsid env \
@@ -489,17 +1031,23 @@ cmd_check() {
       flock -s -w 900 "$(lock_file "$root")" \
       "$0" __run-kimina "$file" "$url" > "$out" 2>&1 &
   else
+    # The runner times lean itself against LEANMAN_TIMEOUT and exits 124; the
+    # `timeout` here only bounds the job as a whole (lock wait, and for incr
+    # the one-off snapshot creation, included).
+    local extra=0
+    [ "$chosen" = incr ] && extra="$LEANMAN_SNAP_TIMEOUT"
     setsid env \
       LEANMAN_ID="$id" LEANMAN_KIND=check LEANMAN_DIR="$root" \
       LEANMAN_TARGET="$file" LEANMAN_MEMO="$memo" \
-      timeout --kill-after=10s "$LEANMAN_TIMEOUT" \
+      timeout --kill-after=10s "$(hard_timeout "$extra")" \
       flock -s -w 900 "$(lock_file "$root")" \
-      "$0" __run-lean "$file" "$lp" "$lb" > "$out" 2>&1 &
+      "$0" __run-lean "$file" "$lp" "$lb" "$chosen" "$caps" "$pd" "$(proj_stamp "$root")" > "$out" 2>&1 &
   fi
   wait $! || rc=$?
   trap - INT TERM
   reap_id "$id"
-  t1=$(date +%s)
+  t1=$(date +%s%3N)
+  ms=$((t1 - t0))
 
   local verdict
   case "$rc" in
@@ -513,27 +1061,45 @@ cmd_check() {
     *)   verdict=infra ;;
   esac
 
+  # What the direct runner left behind: whether a snapshot was used, and the
+  # messages as structured data. Absent for kimina and for a killed job.
+  local meta="$LEANMAN_HOME/run/$id.meta" snap=""
+  snap=$(cat "$LEANMAN_HOME/run/$id.status" 2>/dev/null || true)
+
   if [ "$json" -eq 1 ]; then
     LEANMAN_J_ID="$id" LEANMAN_J_V="$verdict" LEANMAN_J_RC="$rc" \
-    LEANMAN_J_B="$chosen" LEANMAN_J_F="$file" LEANMAN_J_S="$((t1 - t0))" \
-    LEANMAN_J_O="$out" python3 -c '
+    LEANMAN_J_B="$chosen" LEANMAN_J_F="$file" LEANMAN_J_MS="$ms" \
+    LEANMAN_J_O="$out" LEANMAN_J_META="$meta" python3 -c '
 import json, os
-print(json.dumps({
+ms = int(os.environ["LEANMAN_J_MS"])
+obj = {
     "id": os.environ["LEANMAN_J_ID"],
     "verdict": os.environ["LEANMAN_J_V"],
     "exit": int(os.environ["LEANMAN_J_RC"]),
     "backend": os.environ["LEANMAN_J_B"],
     "file": os.environ["LEANMAN_J_F"],
-    "seconds": int(os.environ["LEANMAN_J_S"]),
+    "seconds": ms // 1000,
+    "millis": ms,
     "raw": open(os.environ["LEANMAN_J_O"], encoding="utf-8", errors="replace").read(),
-}, ensure_ascii=False))'
+}
+try:
+    with open(os.environ["LEANMAN_J_META"], encoding="utf-8") as f:
+        obj.update(json.load(f))
+except (OSError, ValueError):
+    pass
+print(json.dumps(obj, ensure_ascii=False))'
   else
     cat "$out"
-    printf 'leanman: %s  [%s]  %ss  leanman-id %s  exit %s\n' \
-      "$verdict" "$chosen" "$((t1 - t0))" "$id" "$rc" >&2
-    [ "$rc" = 124 ] && note "TIMED OUT after ${LEANMAN_TIMEOUT}s — a runaway proof, not a green check"
+    printf 'leanman: %s  [%s]  %s.%ss  leanman-id %s  exit %s%s\n' \
+      "$verdict" "$chosen" "$((ms / 1000))" "$((ms % 1000 / 100))" "$id" "$rc" \
+      "$([ "$chosen" = incr ] && printf '  snapshot %s' "${snap:-none}")" >&2
+    if [ "$rc" = 124 ]; then
+      local limit="$LEANMAN_TIMEOUT"
+      case "$limit" in *[!0-9]*) ;; *) limit="${limit}s" ;; esac
+      note "TIMED OUT after $limit — a runaway proof, not a green check"
+    fi
   fi
-  rm -f "$out" 2>/dev/null || true
+  rm -f "$out" "$meta" "$LEANMAN_HOME/run/$id".* 2>/dev/null || true
   return "$rc"
 }
 
@@ -681,8 +1247,31 @@ cmd_doctor() {
     printf '  kimina         configured but unreachable: %s\n' "$url"
   fi
 
+  # Only a cached binary is inspected: doctor reports, it does not run lake.
+  local lb caps="" incr=0 n mb
+  lb=$(cat "$pd/leanbin" 2>/dev/null || true)
+  if [ -z "$lb" ] || [ ! -x "$lb" ]; then
+    printf '  snapshots      unknown until LEAN_PATH is cached\n'
+  else
+    caps=$(lean_caps "$root" "$lb")
+    if has_cap "$caps" incr; then
+      incr=1
+      n=$(find "$(snap_dir "$root")" -mindepth 2 -maxdepth 2 -name manifest.json 2>/dev/null | wc -l | tr -d ' ')
+      mb=$(du -sm "$(snap_dir "$root")" 2>/dev/null | cut -f1)
+      printf '  snapshots      supported by this lean (incr backend): %s cached, %s MB, at most %s kept\n' \
+        "$n" "${mb:-0}" "$LEANMAN_SNAP_MAX"
+    else
+      printf '  snapshots      not supported by this lean (the incr backend needs Lean >= 4.32)\n'
+    fi
+    has_cap "$caps" json || printf '  lean --json    not supported by this lean -> a sorry is recognised by its wording\n'
+  fi
+
   local backend="lean"
-  [ -n "$url" ] && kimina_alive "$url" && backend="kimina"
+  if [ "$incr" -eq 1 ]; then
+    backend="incr"
+  elif [ -n "$url" ] && kimina_alive "$url"; then
+    backend="kimina"
+  fi
   printf '  backend (auto) %s\n' "$backend"
 
   local cur=""
@@ -725,14 +1314,14 @@ usage_subcommand() {
       ;;
     check)
       printf '%s\n' \
-        'Usage: leanman check [-m MEMO] [-C PROJECT] [--backend auto|kimina|lean] [--json] FILE.lean' \
+        'Usage: leanman check [-m MEMO] [-C PROJECT] [--backend auto|incr|kimina|lean] [--json] FILE.lean' \
         '' \
         'Check one Lean file under a shared project lock.' \
         '' \
         'Options:' \
         '  -m, --memo MEMO       Label the job in leanman ps' \
         '  -C, --project PROJECT  Select the Lean project' \
-        '      --backend BACKEND  Use auto, kimina, or lean (default: auto)' \
+        '      --backend BACKEND  Use auto, incr, kimina, or lean (default: auto)' \
         '      --json             Print machine-readable result JSON' \
         '  help, -h, --help       Show this help' \
         '' \

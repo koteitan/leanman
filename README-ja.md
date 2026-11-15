@@ -35,7 +35,8 @@
      nonzeroを返すので、「0だけを成功とする」こと自体はleanman固有ではありません。
      `leanman check` の違いは **0 green（errorもsorryもない）/ 1 sorry / 2 error /
      3 infra / 124 timeout / 130・137・143 killed** に分類し、direct `lean` とkiminaの
-     どちらでも同じ意味の終了コードと明示的なverdictを返すことです。
+     どちらでも同じ意味の終了コードと明示的なverdictを返すことです。`sorry` は
+     warningの文言ではなく、`lean --json` が返すmessageの種別（`hasSorry`）で判定します。
 
 3. **Q3. 固まった検査を安全に名指しで止められない。** `pkill -f lean` は、狙った
    ジョブと一緒に他のエージェントや自分の shell まで巻き添えにします。手で `lean`
@@ -58,17 +59,32 @@
 
 ## バックエンドの使い分け
 
-既定は `auto` です。通常は何も付けず、`leanman check` に到達可能性と project の一致を
-判定させます。短い断片や、収束すると分かっている証明の反復では、約 0.2 秒で返る
-kimina の速さが効きます。
+既定は `auto` です。通常は何も付けず、`leanman check` に選ばせます。
+
+| backend | 1 回の検査 | network | timeout / kill で計算が止まるか | 使える条件 |
+|---|---|---|---|---|
+| `incr` | 約 0.7 秒 | 不要 | 止まる | Lean 4.32 以上 |
+| `kimina` | 約 0.2 秒 | 必要 | **止まらない** | その project を提供する server があるとき |
+| `lean` | import にかかる時間（約 1.3〜3 秒） | 不要 | 止まる | 常に |
+
+`incr` は `lean` と同じ検査器です。import 後の状態を保存した snapshot から `lean` を
+起動し、小さな検査の時間の大半を占める import を省きます。Lean 4.32 以上では `auto` は
+必ず `incr` を選び、kimina は使いません。それより古い toolchain では、kimina が到達可能
+で project も一致するときだけ kimina を選び、それ以外は `lean` です。
 
 | 状況 | 指定 | 理由 |
 |---|---|---|
-| 通常の証明反復 | `auto` | kimina が到達可能で project も一致するときだけ選び、それ以外は `lean` に落とす |
-| 終わらない可能性がある証明 | `--backend lean` | timeout / kill で server の外に計算を残さない |
-| build 直後、kimina 再起動前 | `--backend lean` | disk 上の新しい `.olean` を使う |
-| サンドボックス内 | `auto` または `--backend lean` | `auto` でも `lean` に落ちる。backend を固定したければ明示する |
-| 一括実行で kimina の速度を前提にする | `--backend kimina` | 到達不能なら exit 3。黙って遅い `lean` に切り替わらない |
+| 通常の証明反復 | `auto` | toolchain に応じて `incr`、kimina、`lean` のどれかを選ぶ |
+| 終わらない可能性がある証明 | Lean 4.32 以上は指定不要。古い toolchain は `--backend lean` | timeout / kill で server の外に計算を残さない |
+| build 直後、kimina 再起動前 | Lean 4.32 以上は指定不要。古い toolchain は `--backend lean` | disk 上の新しい `.olean` を使う |
+| サンドボックス内 | `auto` | `incr` か `lean` になる。どちらも network 不要 |
+| 一括実行で kimina の速度を前提にする | `--backend kimina` | 到達不能なら exit 3。黙って別の backend に切り替わらない |
+| experimental な機能を通さない基準経路で確かめたい | `--backend lean` | snapshot を使わない |
+
+fan-out する worker には、ファイルの先頭行（import と、その前や間にあるコメント）を全員
+同じにさせます。Lean が snapshot を再利用するのは header が 1 バイトも違わないときだけ
+で、違う header には別の snapshot（Mathlib なら約 15 秒、約 313 MB）が作られます。
+project ごとに保持するのは `LEANMAN_SNAP_MAX`（既定 4）個までです。
 
 また、エージェントには原則として毎回 `-C PROJECT` を渡します。共有の既定 project に
 依存しなければ、「検査は通ったが別 project の環境だった」という最も発見しにくい
@@ -95,7 +111,41 @@ kimina の速さが効きます。
 すると、自信のある間違った答えが返ります。そのためディレクトリが一致するときだけ
 kimina を使い、それ以外は黙って遅く確実な経路を選びます。
 
+**なぜ一部のファイルを kimina に渡さないのか。** kimina はファイルをそのまま Lean に
+渡しません。先頭に連続する `import` 行だけを header として扱うので、コメントの下にある
+import は「位置が不正」として拒否されます。また `import Mathlib.X` をすべて
+`import Mathlib` に置き換えるので、Mathlib 全体を build していない project では header
+が失敗し、その失敗は報告されません。どちらも green のファイルを error にします（起動中
+の server で実測）。leanman はこの 2 つの形を見分け、該当するファイルは `lean` で検査し、
+`--backend kimina` の指定時は拒否します。
+
+**なぜ snapshot に manifest を付けるのか。** `lean --incr-load` は、
+`lean --incr-header-save` が保存した状態から検査を始めます。その状態は、作成時に
+読んだ `.olean` の中を指しています。Lean は、それらが同じファイルのままかどうかを
+確認しません。object の位置が変わる再 build の後に古い snapshot を読ませると SIGSEGV
+で落ち、もっと小さな変更なら気付かれないまま進む可能性があります。そこで leanman は、
+snapshot が依存する全ファイルの size、mtime、inode を記録し、読み込みのたびに全部を
+比べます。この比較は `leanman build` を締め出す共有ロックの下で行います。比較に
+通らない snapshot は作り直し、snapshot 使用中に Lean がファイルの error を報告せずに
+異常終了した場合は、snapshot なしでやり直します。
+
+**なぜ kimina より incr を優先するのか。** kimina は約 0.2 秒、incr は約 0.7 秒で
+返ります。しかし常駐 REPL の中の検査は timeout も kill もできず（計算が残って他の
+エージェントを遅くします）、REPL は読み込んだ `.olean` を再起動まで持ち続けます。
+incr は disk を読む普通の process なので、すべての制限が効き、古くなることがありま
+せん。そのため snapshot が使える toolchain では `auto` は kimina を使いません。
+`--backend kimina` を明示すれば従来どおり使えます。
+
 ## 実測値
+
+Lean 4.33 + Mathlib のプロジェクトで、`import Mathlib` から始まるファイルでの計測。
+
+| | 通常の `lean` | `incr` |
+|---|---|---|
+| 検査 1 回 | 3.1s | 0.7s |
+| 8 並列検査の実時間 | 5.1s | 1.9s |
+| 検査 process の常駐メモリ | 6.7 GB | 2.4 GB |
+| snapshot の作成（header ごとに 1 回） | — | 12〜15s、313 MB |
 
 pss-proof の Lean プロジェクト（Lean 4.30 + Mathlib）、28 コア / 31 GB での計測。
 
@@ -109,10 +159,45 @@ pss-proof の Lean プロジェクト（Lean 4.30 + Mathlib）、28 コア / 31 
 | 並列 1 本あたりの限界メモリ | 約 330 MB |
 | サンドボックス内での kimina 探査失敗 | 3ms |
 
+## 本家 Lean との関係
+
+Lean 4.36.0-rc2（2026 年 11 月）と比べた結果です。leanman は本家にあるものは使い、
+ないものを補います。
+
+| 本家 | 状態 | leanman での扱い |
+|---|---|---|
+| `lean --json`、message の種別 `hasSorry` | 4.8 / 4.15 から | verdict の判定に使う |
+| `lean -E hasSorry` | sorry も error も終了コード 1。4.31 より前は 0 のまま | 3 値の verdict には使えない |
+| `lean -M` | kernel の確認点でしか判定されない | 常駐メモリを監視する watchdog を持つ |
+| 実時間の timeout | なし（`-T` はメモリ確保回数） | `LEANMAN_TIMEOUT` |
+| `lean --incr-header-save` / `--incr-load` | 4.32、experimental、有効性の確認なし | `incr` backend。有効性の確認を追加 |
+| `lake build` 同士のロック | `lake.lock` は 2023 年から無効 | 共有 / 排他ロック |
+| ジョブの handle、ps、kill | なし | leanman-id |
+| `lake check`、`lake comparator` | 4.35。project 全体を kernel で再検査し、公理を監査する | 補完関係。最終的な受け入れ確認に使う |
+| [Lean Beam](https://github.com/leanprover/lean-beam)（4.36 から同梱） | エージェント向けの常駐言語サーバー。goal の表示、その場でのタクティク試行 | 補完関係。project 内のファイル編集に使う |
+
+このうち 2 つは、leanman の代わりではなく併用する価値があります。`leanman check` は
+公理を見ないので、独自の `axiom` を宣言したファイルも green になります。project 全体
+について「証明済みか、どの公理に依存するか」に答えるのは `lake check` です。Lean Beam
+は、1 つのエージェントが project 内のファイルを編集する作業に向いています。verdict は
+返さず（sorry が残っていても `save_ready` は true）、ファイルが workspace 内にある必要
+があり、CLI は loopback TCP を使うので、socket が禁止されたサンドボックスでは動きま
+せん。
+
+## テスト
+
+`tests/run.sh` は、インストール済みの toolchain ごとに使い捨ての project を build し、
+専用の `LEANMAN_HOME` で回帰テストを実行します。対象は verdict、テキスト出力と JSON
+出力、timeout、メモリ上限、kill、および incr backend の作成、再利用、並行実行、
+追い出し、古い snapshot と壊れた snapshot の扱いです。kimina の client は小さな
+スタブ server に対して実行し、worker は bubblewrap（project は読み取り専用、network
+なし）で再現します。toolchain 1 つにつき約 30 秒かかります。
+
 ## isbman との関係
 
 [`isbman`](https://github.com/koteitan/isbman) は Isabelle/HOL 向けの同じ発想の
 ツールで、leanman は その id ベースの reaping をそのまま借りています。違いは Lean
-由来です。heap の隔離が不要（検査は何も書かないので隔離する store が無く、`gc`
-サブコマンドも要らない）で、バックエンドが 1 つではなく 2 つある（常駐 REPL が
-存在し、届くことがあるため）点です。
+由来です。heap の隔離が不要（検査は project に何も書かないので隔離する store が
+無く、`gc` サブコマンドも要らない）で、バックエンドが 1 つではない（常駐 REPL が
+存在して届くことがあり、新しい toolchain では snapshot から検査を始められるため）
+点です。

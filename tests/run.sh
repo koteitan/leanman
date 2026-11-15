@@ -1,0 +1,432 @@
+#!/usr/bin/env bash
+# leanman regression tests.
+#
+# Builds a throwaway core-only Lean project per toolchain and exercises the
+# CLI against it. Nothing outside a temp directory is touched: LEANMAN_HOME is
+# private to the run, so the recorded default project, the locks and the
+# snapshots of real projects are never seen.
+#
+#   tests/run.sh                       # every installed leanprover/lean4 toolchain
+#   tests/run.sh leanprover/lean4:v4.33.1
+#   KEEP=1 tests/run.sh                # keep the temp directory for inspection
+#
+# Needs elan, lake, python3; uses bwrap when present. About half a minute per
+# toolchain.
+
+set -u
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+LM="${LEANMAN_UNDER_TEST:-$HERE/../scripts/leanman}"
+[ -x "$LM" ] || { echo "not executable: $LM" >&2; exit 2; }
+
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/leanman-test.XXXXXX")
+cleanup() { [ -n "${KEEP:-}" ] && echo "kept: $TMP" || rm -rf "$TMP"; }
+trap cleanup EXIT
+
+export LEANMAN_KIMINA_ENV=/nonexistent/kimina.env
+unset LEANMAN_PROJECT LEANMAN_BACKEND LEANMAN_KIMINA_URL LEANMAN_MEMO \
+      LEANMAN_TIMEOUT LEANMAN_MEMORY LEANMAN_SNAP_MAX LEANMAN_SNAP_TIMEOUT
+
+pass=0; fail=0
+ok()  { pass=$((pass + 1)); printf '  ok    %s\n' "$1"; }
+bad() { fail=$((fail + 1)); printf '  FAIL  %s\n' "$1"; [ -n "${2:-}" ] && printf '        %s\n' "$2"; return 0; }
+
+# run CMD... ; sets OUT (stdout), ERR (stderr), RC
+run() { OUT=$("$@" 2>"$TMP/stderr"); RC=$?; ERR=$(cat "$TMP/stderr"); }
+tail_err() { printf '%s' "$ERR" | tail -4 | tr '\n' ' ' | cut -c1-300; }
+
+# expect_rc NAME WANT CMD...
+expect_rc() {
+  local name="$1" want="$2"; shift 2
+  run "$@"
+  if [ "$RC" = "$want" ]; then ok "$name"; else bad "$name" "exit $RC, wanted $want :: $(tail_err)"; fi
+}
+# jget EXPR  (reads JSON from $OUT, evaluates EXPR with d = the object)
+jget() { printf '%s' "$OUT" | python3 -c 'import json,sys
+d = json.loads(sys.stdin.read())
+print(eval(sys.argv[1], {"d": d}))' "$1" 2>/dev/null; }
+# expect_json NAME EXPR WANT   (against the JSON already in $OUT)
+expect_json() {
+  local got; got=$(jget "$2")
+  if [ "$got" = "$3" ]; then ok "$1"; else bad "$1" "$2 = '$got', wanted '$3'"; fi
+}
+now_ms() { date +%s%3N; }
+has_cap() { case " $CAPS " in *" $1 "*) return 0 ;; esac; return 1; }
+
+write_fixture() {  # $1 = project dir, $2 = toolchain
+  mkdir -p "$1/Fx"
+  printf '%s\n' "$2" > "$1/lean-toolchain"
+  cat > "$1/lakefile.toml" <<'EOF'
+name = "fx"
+defaultTargets = ["Fx"]
+
+[[lean_lib]]
+name = "Fx"
+EOF
+  printf 'import Fx.Basic\n' > "$1/Fx.lean"
+  printf 'def Fx.foo : Nat := 1\n\ntheorem Fx.foo_eq : Fx.foo = 1 := rfl\n' > "$1/Fx/Basic.lean"
+}
+
+write_workers() {  # $1 = worker dir (outside the project, like a real worker)
+  mkdir -p "$1"
+  printf 'theorem t_ok : 1 + 1 = 2 := rfl\n' > "$1/ok.lean"
+  printf 'theorem t_sorry : 1 + 1 = 2 := by sorry\n' > "$1/sorry.lean"
+  printf 'theorem t_err : 1 + 1 = 3 := rfl\n' > "$1/err.lean"
+  printf 'theorem t_a : 1 + 1 = 2 := rfl\n\ntheorem t_b : 2 + 2 = 4 := by sorry\n\n#check t_a\n\ndef x : Nat := "no"\n' > "$1/mixed.lean"
+  printf 'import Fx\n\ntheorem t_one : Fx.foo = 1 := rfl\n' > "$1/fx_one.lean"
+  printf 'import Fx\n\ntheorem t_two : Fx.foo = 2 := rfl\n' > "$1/fx_two.lean"
+  printf -- '-- a leading comment\nimport Fx.Basic\n\ntheorem t_c : Fx.foo = Fx.foo := rfl\n' > "$1/fx_comment.lean"
+  printf 'import Fx.Basic\nimport Init.Data.List.Basic\n\ntheorem t_d : [1].length = 1 := rfl\n' > "$1/fx_two_imports.lean"
+  printf 'import Fx.NoSuchModule\n\ntheorem t_e : True := trivial\n' > "$1/bad_import.lean"
+  printf 'import Mathlib.Tactic\n\ntheorem t_m : True := trivial\n' > "$1/mathlib_part.lean"
+  printf 'partial def spin (n : Nat) : Nat := spin (n + 1)\n\n#eval spin 0\n' > "$1/spin.lean"
+  printf 'partial def grow (acc : Array Nat) (n : Nat) : Nat :=\n  if n = 0 then acc.size else grow (acc.push n) (n - 1)\n\n#eval grow #[] 4000000000\n' > "$1/grow.lean"
+}
+
+test_toolchain() {
+  local tc="$1" tag; tag=$(printf '%s' "$tc" | tr -c 'A-Za-z0-9._' '-')
+  local P="$TMP/$tag/proj" W="$TMP/$tag/work"
+  export LEANMAN_HOME="$TMP/$tag/home"
+  mkdir -p "$LEANMAN_HOME"
+  write_fixture "$P" "$tc"; write_workers "$W"
+  echo "== $tc"
+
+  # ---- setup / doctor -------------------------------------------------------
+  expect_rc "setup builds the fixture" 0 "$LM" setup -C "$P"
+  run "$LM" doctor -C "$P"
+  [ "$RC" = 0 ] && printf '%s' "$OUT" | grep -q "project  *$P" && ok "doctor reports the project" \
+    || bad "doctor reports the project" "$OUT"
+  local LB; LB=$(cat "$LEANMAN_HOME"/proj/*/leanbin 2>/dev/null | head -1)
+  local LP; LP=$(cat "$LEANMAN_HOME"/proj/*/leanpath 2>/dev/null | head -1)
+  CAPS=""
+  "$LB" --help 2>&1 | grep -q -- '--json' && CAPS="$CAPS json"
+  "$LB" --help 2>&1 | grep -q -- '--incr-load' && CAPS="$CAPS incr"
+  echo "   lean capabilities:${CAPS:- (none)}"
+
+  # ---- verdicts by exit code ------------------------------------------------
+  local b
+  for b in lean auto; do
+    expect_rc "[$b] green  -> 0" 0 "$LM" check --backend "$b" "$W/ok.lean"
+    expect_rc "[$b] sorry  -> 1" 1 "$LM" check --backend "$b" "$W/sorry.lean"
+    expect_rc "[$b] error  -> 2" 2 "$LM" check --backend "$b" "$W/err.lean"
+    expect_rc "[$b] error wins over sorry -> 2" 2 "$LM" check --backend "$b" "$W/mixed.lean"
+    expect_rc "[$b] project import, true statement -> 0" 0 "$LM" check --backend "$b" "$W/fx_one.lean"
+    expect_rc "[$b] project import, false statement -> 2" 2 "$LM" check --backend "$b" "$W/fx_two.lean"
+    expect_rc "[$b] unknown import -> 2" 2 "$LM" check --backend "$b" "$W/bad_import.lean"
+  done
+  expect_rc "missing file -> 3" 3 "$LM" check "$W/nope.lean"
+  expect_rc "unknown backend -> 3" 3 "$LM" check --backend bogus "$W/ok.lean"
+
+  # ---- output is what lean itself prints -------------------------------------
+  local f want
+  for f in ok sorry err mixed fx_two; do
+    want=$(LEAN_PATH="$LP" "$LB" "$W/$f.lean" 2>&1)
+    run "$LM" check --backend lean "$W/$f.lean"
+    if [ "$OUT" = "$want" ]; then ok "text output equals plain lean ($f)"
+    else bad "text output equals plain lean ($f)" "got: $(printf '%s' "$OUT" | head -3 | tr '\n' '|') want: $(printf '%s' "$want" | head -3 | tr '\n' '|')"; fi
+  done
+
+  # ---- --json -----------------------------------------------------------------
+  run "$LM" check --backend lean --json "$W/sorry.lean"
+  expect_json "json: verdict of a sorry file" 'd["verdict"]' sorry
+  expect_json "json: exit of a sorry file" 'd["exit"]' 1
+  expect_json "json: raw carries the lean text" '"declaration uses" in d["raw"]' True
+  if has_cap json; then
+    expect_json "json: structured message has kind hasSorry" \
+      'any(m.get("kind") == "hasSorry" for m in d["messages"])' True
+    run "$LM" check --backend lean --json "$W/mixed.lean"
+    expect_json "json: messages keep severity and position" \
+      'sorted({(m["severity"], m["pos"]["line"]) for m in d["messages"]})' \
+      "[('error', 7), ('information', 5), ('warning', 3)]"
+  fi
+
+  # ---- timeout, memory limit, kill -------------------------------------------
+  local t0 t1 id bg rc
+  t0=$(now_ms)
+  expect_rc "runaway proof -> 124" 124 env LEANMAN_TIMEOUT=3 "$LM" check --backend lean "$W/spin.lean"
+  t1=$(now_ms)
+  [ $((t1 - t0)) -lt 12000 ] && ok "timeout returns promptly ($((t1 - t0)) ms)" \
+    || bad "timeout returns promptly" "$((t1 - t0)) ms"
+  run env LEANMAN_TIMEOUT=30 LEANMAN_MEMORY=700 "$LM" check --backend lean "$W/grow.lean"
+  if [ "$RC" = 2 ] && printf '%s' "$OUT" | grep -q 'LEANMAN_MEMORY'; then ok "memory limit kills the check -> 2"
+  else bad "memory limit kills the check -> 2" "exit $RC :: $(printf '%s' "$OUT" | tail -2 | tr '\n' ' ') $(tail_err)"; fi
+  expect_rc "memory limit 0 disables the watchdog" 0 env LEANMAN_MEMORY=0 "$LM" check --backend lean "$W/ok.lean"
+
+  LEANMAN_TIMEOUT=120 "$LM" check --backend lean -m "killme-$$" "$W/spin.lean" >/dev/null 2>&1 &
+  bg=$!; id=""
+  for _ in $(seq 1 100); do
+    id=$("$LM" ps 2>/dev/null | awk -v m="killme-$$" '$6 == m {print $1}')
+    [ -n "$id" ] && break; sleep 0.1
+  done
+  if [ -n "$id" ]; then
+    ok "ps lists the running job"
+    "$LM" kill "$id" >/dev/null 2>&1
+    wait "$bg"; rc=$?
+    case "$rc" in 143|137) ok "kill by leanman-id -> $rc" ;; *) bad "kill by leanman-id" "exit $rc" ;; esac
+    "$LM" ps 2>/dev/null | grep -q "killme-$$" && bad "nothing left after kill" || ok "nothing left after kill"
+  else
+    bad "ps lists the running job"; kill "$bg" 2>/dev/null; wait "$bg" 2>/dev/null
+  fi
+
+  # ---- no fixed per-check delay ----------------------------------------------
+  local best=999999 d
+  for _ in 1 2 3; do
+    t0=$(now_ms); "$LM" check --backend lean "$W/ok.lean" >/dev/null 2>&1; t1=$(now_ms)
+    d=$((t1 - t0)); [ "$d" -lt "$best" ] && best=$d
+  done
+  [ "$best" -lt 1000 ] && ok "a trivial check takes under 1 s (best of 3: $best ms)" \
+    || bad "a trivial check takes under 1 s" "best of 3: $best ms"
+
+  # ---- incr backend ------------------------------------------------------------
+  if has_cap incr; then
+    test_incr "$P" "$W"
+  else
+    expect_rc "incr backend refused on a toolchain without --incr-load -> 3" 3 \
+      "$LM" check --backend incr "$W/ok.lean"
+    run "$LM" check --json "$W/ok.lean"
+    expect_json "auto falls back to lean" 'd["backend"]' lean
+  fi
+
+  # ---- kimina client, against the stub ------------------------------------------
+  if [ -n "$STUB_URL" ]; then
+    expect_rc "[kimina] green -> 0" 0 env LEANMAN_KIMINA_URL="$STUB_URL" "$LM" check --backend kimina "$W/ok.lean"
+    expect_rc "[kimina] sorry -> 1" 1 env LEANMAN_KIMINA_URL="$STUB_URL" "$LM" check --backend kimina "$W/sorry.lean"
+    expect_rc "[kimina] error -> 2" 2 env LEANMAN_KIMINA_URL="$STUB_URL" "$LM" check --backend kimina "$W/err.lean"
+    run env LEANMAN_KIMINA_URL="$STUB_URL" "$LM" check --json "$W/ok.lean"
+    if has_cap incr; then
+      expect_json "auto prefers incr to a reachable kimina" 'd["backend"]' incr
+    else
+      expect_json "auto picks a reachable kimina" 'd["backend"]' kimina
+    fi
+    # kimina does not check a file as written (comment above the imports;
+    # Mathlib.* rewritten to all of Mathlib). The stub would call these green.
+    expect_rc "[kimina] refuses a file with a comment above its imports -> 3" 3 \
+      env LEANMAN_KIMINA_URL="$STUB_URL" "$LM" check --backend kimina "$W/fx_comment.lean"
+    run env LEANMAN_KIMINA_URL="$STUB_URL" "$LM" check --json "$W/fx_comment.lean"
+    expect_json "auto keeps that file away from kimina" '(d["exit"], d["backend"] != "kimina")' "(0, True)"
+    expect_rc "[kimina] refuses Mathlib.* imports without a full Mathlib build -> 3" 3 \
+      env LEANMAN_KIMINA_URL="$STUB_URL" "$LM" check --backend kimina "$W/mathlib_part.lean"
+    run env LEANMAN_KIMINA_URL="$STUB_URL" "$LM" check --json "$W/mathlib_part.lean"
+    expect_json "auto keeps that file away from kimina too" '(d["exit"], d["backend"] != "kimina")' "(2, True)"
+    expect_rc "[kimina] unreachable and required -> 3" 3 \
+      env LEANMAN_KIMINA_URL=http://127.0.0.1:9/api/check "$LM" check --backend kimina "$W/ok.lean"
+    run env LEANMAN_KIMINA_URL=http://127.0.0.1:9/api/check "$LM" check --json "$W/ok.lean"
+    expect_json "auto with an unreachable kimina still decides" \
+      '(d["exit"], d["backend"] in ("incr", "lean"))' "(0, True)"
+  fi
+
+  # ---- as a sandboxed worker: read-only project tree, no network ---------------
+  if [ -n "$HAVE_BWRAP" ]; then
+    sb() {
+      bwrap --ro-bind / / --dev /dev --proc /proc --unshare-net \
+        --bind "$LEANMAN_HOME" "$LEANMAN_HOME" --bind "$W" "$W" "$@"
+    }
+    rm -rf "$LEANMAN_HOME"/proj/*/snap
+    expect_rc "[read-only tree, no network] green -> 0" 0 sb "$LM" check "$W/fx_one.lean"
+    expect_rc "[read-only tree, no network] sorry -> 1" 1 sb "$LM" check "$W/sorry.lean"
+    expect_rc "[read-only tree, no network] error -> 2" 2 sb "$LM" check "$W/fx_two.lean"
+    if has_cap incr; then
+      run sb "$LM" check --json "$W/fx_one.lean"
+      expect_json "[read-only tree, no network] snapshot made inside is reused" \
+        '(d["exit"], d["backend"], d["snapshot"])' "(0, 'incr', 'hit')"
+      run "$LM" check --json "$W/fx_one.lean"
+      expect_json "... and by a check outside the sandbox" '(d["exit"], d["snapshot"])' "(0, 'hit')"
+    fi
+  fi
+
+  # ---- build -------------------------------------------------------------------
+  expect_rc "build under the exclusive lock" 0 "$LM" build -C "$P"
+}
+
+snap_count() { find "$LEANMAN_HOME"/proj/*/snap -mindepth 2 -maxdepth 2 -name manifest.json 2>/dev/null | wc -l | tr -d ' '; }
+
+test_incr() {
+  local P="$1" W="$2" i
+  run "$LM" check --json "$W/ok.lean"
+  expect_json "auto picks incr when the toolchain has it" 'd["backend"]' incr
+
+  run "$LM" check --backend lean --json "$W/ok.lean"
+  expect_json "backend lean never uses a snapshot" 'd.get("snapshot")' off
+
+  rm -rf "$LEANMAN_HOME"/proj/*/snap
+  run "$LM" check --backend incr --json "$W/fx_one.lean"
+  expect_json "incr: first check creates the snapshot" 'd["snapshot"]' created
+  expect_json "incr: first check is green" 'd["exit"]' 0
+  run "$LM" check --backend incr --json "$W/fx_one.lean"
+  expect_json "incr: second check hits the snapshot" 'd["snapshot"]' hit
+  expect_json "incr: second check is green" 'd["exit"]' 0
+  run "$LM" check --backend incr --json "$W/fx_two.lean"
+  expect_json "incr: same header, other file hits" 'd["snapshot"]' hit
+  expect_json "incr: false statement is an error" 'd["exit"]' 2
+
+  expect_rc "incr: sorry -> 1" 1 "$LM" check --backend incr "$W/sorry.lean"
+  expect_rc "incr: error -> 2" 2 "$LM" check --backend incr "$W/err.lean"
+  expect_rc "incr: green -> 0" 0 "$LM" check --backend incr "$W/ok.lean"
+  run "$LM" check --backend incr --json "$W/sorry.lean"
+  expect_json "incr: sorry file hits and reports hasSorry" \
+    '(d["snapshot"], any(m.get("kind") == "hasSorry" for m in d["messages"]))' "('hit', True)"
+
+  run "$LM" check --backend incr --json "$W/fx_comment.lean"
+  expect_json "incr: a different header gets its own snapshot" 'd["snapshot"]' created
+  expect_json "incr: ... and is green" 'd["exit"]' 0
+  expect_rc "incr: unknown import -> 2" 2 "$LM" check --backend incr "$W/bad_import.lean"
+  expect_rc "incr: unknown import -> 2 again (no snapshot to reuse)" 2 "$LM" check --backend incr "$W/bad_import.lean"
+
+  local want f LB LP
+  LB=$(cat "$LEANMAN_HOME"/proj/*/leanbin | head -1); LP=$(cat "$LEANMAN_HOME"/proj/*/leanpath | head -1)
+  for f in mixed fx_two sorry; do
+    want=$(LEAN_PATH="$LP" "$LB" "$W/$f.lean" 2>&1)
+    run "$LM" check --backend incr "$W/$f.lean"
+    [ "$OUT" = "$want" ] && ok "incr: text output equals plain lean ($f)" \
+      || bad "incr: text output equals plain lean ($f)" "got: $(printf '%s' "$OUT" | head -3 | tr '\n' '|')"
+  done
+
+  expect_rc "incr: runaway proof -> 124" 124 env LEANMAN_TIMEOUT=3 "$LM" check --backend incr "$W/spin.lean"
+  run env LEANMAN_TIMEOUT=30 LEANMAN_MEMORY=700 "$LM" check --backend incr "$W/grow.lean"
+  [ "$RC" = 2 ] && printf '%s' "$OUT" | grep -q 'LEANMAN_MEMORY' && ok "incr: memory limit kills the check -> 2" \
+    || bad "incr: memory limit kills the check -> 2" "exit $RC"
+
+  # a truncated snapshot file must be noticed, not loaded
+  local s; s=$(find "$LEANMAN_HOME"/proj/*/snap -name s.snap | head -1)
+  : > "$s"
+  run "$LM" check --backend incr --json "$W/fx_one.lean"
+  expect_json "incr: damaged snapshot is rebuilt, verdict unaffected" \
+    '(d["exit"], d["snapshot"] in ("created", "hit"))' "(0, True)"
+
+  # garbage that keeps size, mtime and inode gets past the manifest. The run
+  # that loads it dies without blaming the file; that must not become a verdict
+  for s in $(find "$LEANMAN_HOME"/proj/*/snap -name s.snap); do
+    python3 - "$s" <<'EOF'
+import os, sys
+p = sys.argv[1]
+st = os.stat(p)
+with open(p, "r+b") as f:
+    f.write(b"\xff" * min(st.st_size, 1 << 20))
+os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+EOF
+  done
+  run env LEANMAN_TIMEOUT=60 "$LM" check --backend incr --json "$W/fx_one.lean"
+  expect_json "incr: a snapshot that fails to load is dropped and the check redone" \
+    '(d["exit"], d["snapshot"])' "(0, 'retry')"
+  run env LEANMAN_TIMEOUT=60 "$LM" check --backend incr --json "$W/fx_two.lean"
+  expect_json "incr: ... same for a file with an error" '(d["exit"], d["snapshot"] in ("retry", "created"))' "(2, True)"
+
+  # concurrent first use: nobody waits, nobody fails
+  rm -rf "$LEANMAN_HOME"/proj/*/snap
+  local pids="" allok=1
+  for i in 1 2 3 4 5 6; do
+    "$LM" check --backend incr --json "$W/fx_two_imports.lean" > "$TMP/par.$i" 2>/dev/null &
+    pids="$pids $!"
+  done
+  for i in $pids; do wait "$i" || allok=0; done
+  [ "$allok" = 1 ] && ok "incr: 6 concurrent first checks are all green" || bad "incr: 6 concurrent first checks are all green"
+  local created; created=$(cat "$TMP"/par.* | grep -c '"snapshot": "created"')
+  [ "$created" = 1 ] && ok "incr: exactly one of them created the snapshot" \
+    || bad "incr: exactly one of them created the snapshot" "created=$created: $(cat "$TMP"/par.* | grep -o '"snapshot": "[a-z]*"' | tr '\n' ' ')"
+  run "$LM" check --backend incr --json "$W/fx_two_imports.lean"
+  expect_json "incr: afterwards it hits" 'd["snapshot"]' hit
+
+  # LRU bound on the number of snapshots kept per project
+  rm -rf "$LEANMAN_HOME"/proj/*/snap
+  for f in ok fx_one fx_comment fx_two_imports; do
+    LEANMAN_SNAP_MAX=2 "$LM" check --backend incr "$W/$f.lean" >/dev/null 2>&1
+  done
+  [ "$(snap_count)" -le 2 ] && ok "incr: LEANMAN_SNAP_MAX bounds the cache ($(snap_count) kept)" \
+    || bad "incr: LEANMAN_SNAP_MAX bounds the cache" "$(snap_count) kept"
+
+  # a build that changes nothing leaves the snapshot usable
+  "$LM" check --backend incr "$W/fx_one.lean" >/dev/null 2>&1
+  expect_rc "incr: leanman build with nothing to do" 0 "$LM" build -C "$P"
+  run "$LM" check --backend incr --json "$W/fx_one.lean"
+  expect_json "incr: snapshot survives a no-op build" 'd["snapshot"]' hit
+
+  # a library rebuild through leanman: the old snapshot is refused and replaced
+  printf 'def Fx.pad1 : Nat := 10\n\ndef Fx.pad2 : String := "padding that moves every later object"\n\ndef Fx.foo : Nat := 2\n\ntheorem Fx.foo_eq : Fx.foo = 2 := rfl\n' > "$P/Fx/Basic.lean"
+  expect_rc "incr: leanman build after a library change" 0 "$LM" build -C "$P"
+  run "$LM" check --backend incr --json "$W/fx_one.lean"
+  expect_json "incr: old statement now fails, from a fresh snapshot" \
+    '(d["exit"], d["snapshot"])' "(2, 'created')"
+  expect_rc "incr: new statement now holds -> 0" 0 "$LM" check --backend incr "$W/fx_two.lean"
+
+  # a rebuild that bypasses leanman leaves a stale snapshot behind; loading it
+  # crashes lean, so leanman has to notice from the files alone
+  run "$LM" check --backend incr --json "$W/fx_two.lean"
+  expect_json "incr: snapshot in place before the outside rebuild" 'd["snapshot"]' hit
+  printf 'def Fx.pad0 : List Nat := [1, 2, 3, 4, 5, 6, 7, 8]\n\ndef Fx.foo : Nat := 1\n\ntheorem Fx.foo_eq : Fx.foo = 1 := rfl\n' > "$P/Fx/Basic.lean"
+  ( cd "$P" && lake build >/dev/null 2>&1 ) || bad "outside rebuild of the fixture"
+  run "$LM" check --backend incr --json "$W/fx_one.lean"
+  expect_json "incr: stale snapshot detected after an outside rebuild" \
+    '(d["exit"], d["snapshot"])' "(0, 'created')"
+  expect_rc "incr: and the other statement fails again -> 2" 2 "$LM" check --backend incr "$W/fx_two.lean"
+
+  run "$LM" doctor -C "$P"
+  printf '%s' "$OUT" | grep -qi 'snapshot' && ok "doctor reports snapshot support" || bad "doctor reports snapshot support" "$OUT"
+}
+
+# A stand-in for kimina-lean-server, just enough to drive leanman's client: it
+# answers POST /api/check from the text of the snippet. Bound to 127.0.0.1 on a
+# port the OS picks; skipped where sockets are not allowed.
+STUB_URL=""; STUB_PID=""
+python3 - "$TMP/stub.port" >/dev/null 2>&1 <<'EOF' &
+import http.server, json, sys
+
+class Stub(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        self.send_response(404)
+        self.end_headers()
+
+    def do_POST(self):
+        size = int(self.headers.get("Content-Length", 0))
+        code = json.loads(self.rfile.read(size))["snippets"][0]["code"]
+        pos = {"pos": {"line": 1, "column": 8}, "endPos": {"line": 1, "column": 15}}
+        msgs, sorries = [], []
+        if "sorry" in code:
+            msgs.append(dict(pos, severity="warning", data="declaration uses 'sorry'"))
+            sorries.append(pos)
+        if "= 3" in code:
+            msgs.append(dict(pos, severity="error", data="type mismatch"))
+        body = json.dumps({"results": [{"id": "leanman", "time": 0.01, "response": {
+            "messages": msgs, "sorries": sorries, "env": 0}}]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+server = http.server.HTTPServer(("127.0.0.1", 0), Stub)
+with open(sys.argv[1], "w") as f:
+    f.write(str(server.server_address[1]))
+server.serve_forever()
+EOF
+STUB_PID=$!
+for _ in $(seq 1 30); do [ -s "$TMP/stub.port" ] && break; sleep 0.1; done
+if [ -s "$TMP/stub.port" ]; then
+  STUB_URL="http://127.0.0.1:$(cat "$TMP/stub.port")/api/check"
+else
+  echo "note: kimina stub could not listen; kimina client tests skipped"
+fi
+cleanup() {
+  [ -n "$STUB_PID" ] && kill "$STUB_PID" 2>/dev/null
+  [ -n "${KEEP:-}" ] && echo "kept: $TMP" || rm -rf "$TMP"
+}
+
+HAVE_BWRAP=""
+bwrap --ro-bind / / --dev /dev --proc /proc true 2>/dev/null && HAVE_BWRAP=1
+[ -n "$HAVE_BWRAP" ] || echo "note: bwrap unavailable; sandboxed-worker tests skipped"
+
+if [ "$#" -gt 0 ]; then
+  TOOLCHAINS=("$@")
+else
+  mapfile -t TOOLCHAINS < <(elan toolchain list 2>/dev/null | awk '{print $1}' | grep -E '^leanprover/lean4:v[0-9]')
+fi
+[ "${#TOOLCHAINS[@]}" -gt 0 ] || { echo "no toolchains to test" >&2; exit 2; }
+
+echo "leanman under test: $LM ($("$LM" version))"
+for tc in "${TOOLCHAINS[@]}"; do test_toolchain "$tc"; done
+
+echo
+echo "passed $pass, failed $fail"
+[ "$fail" -eq 0 ]

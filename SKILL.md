@@ -41,7 +41,7 @@ NOT a system PID.
 
 - **Check (worker, parallel)**: `leanman check [-m MEMO] FILE.lean`. Add `-C
   PROJECT` if no default is recorded, `--json` for machine-readable output,
-  `--backend kimina|lean` to override the automatic choice. `-m` labels the job
+  `--backend incr|kimina|lean` to override the automatic choice. `-m` labels the job
   in `leanman ps` — pass it when several agents run at once.
 
 - **Build (manager only)**: `leanman build [-m MEMO] [lake-build-args...]` —
@@ -55,7 +55,8 @@ NOT a system PID.
   started from the current project.
 
 - **Diagnose**: `leanman doctor` — which backend would be used and why, whether
-  this shell is sandboxed, and whether the `LEAN_PATH` cache is fresh.
+  this shell is sandboxed, whether the `LEAN_PATH` cache is fresh, and whether
+  this toolchain supports snapshots (and how many are cached).
 
 ## Read the exit code, never the output
 
@@ -78,6 +79,18 @@ tool call whose command was cut short also returns empty output. "No output"
 therefore does not mean green, and an agent that reports success from silence
 is reporting a proof it never verified. `leanman check` collapses that to one
 number: only exit 0 is green.
+
+A check stopped by the memory limit (`LEANMAN_MEMORY`, default 8192 MB) also
+exits 2, with `leanman: killed — lean used more than N MB` as its last line.
+Like 124, that run decided nothing about the proof.
+
+`--json` prints one object: `id`, `verdict`, `exit`, `backend`, `file`,
+`seconds`, `millis`, and `raw` (the text a bare `lean FILE` would print). The
+direct backends add `snapshot` (what the incr backend did — see below) and
+`messages`: Lean's own message objects with `severity`, `kind`, `pos`, `endPos`
+and `data`. Read those instead of parsing `raw`. A sorry is the message whose
+`kind` is `hasSorry`; that kind, not the wording of the warning, is what
+decides exit 1.
 
 ### `#print axioms` output is void unless the exit code is 0 or 1
 
@@ -108,8 +121,15 @@ regressed in no way; it has simply not elaborated yet.
 exit 2 means Lean reported at least one error and **every** axiom figure in
 that run is void — not only `sorryAx`. Only on exit 0 or 1 does
 `#print axioms` describe the proof you actually wrote. There is no separate
-error count in `--json` because the exit code already carries it; `raw` holds
-the full message list if you need details.
+error count in `--json` because the exit code already carries it; `messages`
+(or `raw`) holds the full message list if you need details.
+
+`leanman check` never looks at axioms: a file that declares its own `axiom`, or
+proves by `native_decide`, is green. For the question "is the whole project
+proved, and from which axioms", Lean 4.35 and newer ship `lake check`: it
+builds the default targets, replays them through the kernel and fails on any
+axiom outside the standard ones (exit 0 / 1 / 2; Linux with `bubblewrap`). Use
+it for final acceptance, not in the inner loop — it is a whole-project build.
 
 ## Several projects on one machine
 
@@ -146,18 +166,25 @@ makes every project on the machine look identical.
   silently verify against a different project's environment.
 - Workers do **not** edit library files that other agents import. They write
   their own proof files. When a library really must change, the manager stops
-  the fan-out, runs `leanman build`, restarts kimina, and resumes.
+  the fan-out, runs `leanman build`, restarts kimina if one serves the project,
+  and resumes.
 
 ## Backends
 
-| | latency | needs network | timeout kills the work? |
-|---|---|---|---|
-| `kimina` | ~0.2s | yes | **no** — see below |
-| `lean` | ~1.3s | no | yes |
+| | latency | needs network | timeout kills the work? | available |
+|---|---|---|---|---|
+| `incr` | ~0.7s | no | yes | Lean 4.32 and newer |
+| `kimina` | ~0.2s | yes | **no** — see below | when a server serves this project |
+| `lean` | the import cost: ~1.3s to ~3s | no | yes | always |
+
+`incr` and `lean` are the same checker: a direct `lean` process reading the
+oleans on disk. `incr` starts it from a snapshot of the state after the
+imports, which is where nearly all of a small check's time goes (measured with
+`import Mathlib` on Lean 4.33: 3.1s plain, 0.7s from the snapshot).
 
 `codex:rescue` runs its shell under seccomp that denies `socket()`, `connect()`
 and `bind()` outright, so **no** HTTP client can reach kimina from there — not
-curl, not a Unix socket, not a relay. The `lean` backend needs no network at
+curl, not a Unix socket, not a relay. The direct backends need no network at
 all, so a sandboxed worker runs the identical command and gets the identical
 exit codes. Detection is free: the failed probe costs ~3ms under the sandbox.
 
@@ -168,20 +195,27 @@ Override only for the reasons in the last table of this section.
 
 | how | effect |
 |---|---|
-| `leanman check FILE.lean` | `auto` (default): kimina when usable, else `lean` |
-| `leanman check --backend lean FILE.lean` | always `lean`; kimina is never consulted |
+| `leanman check FILE.lean` | `auto` (default): `incr` when the toolchain has it; otherwise kimina when usable, else `lean` |
+| `leanman check --backend incr FILE.lean` | snapshot-started `lean`; **exits 3** on a toolchain without `--incr-load` |
+| `leanman check --backend lean FILE.lean` | always plain `lean`; no snapshot, and kimina is never consulted |
 | `leanman check --backend kimina FILE.lean` | kimina required; **exits 3 if unreachable** instead of silently falling back |
 | `LEANMAN_BACKEND=lean` | change the default for a whole agent / fan-out |
 | `LEANMAN_KIMINA_URL=http://host:port/api/check` | point at a specific instance; skips the project match |
 
-`auto` picks kimina only when **all** of these hold:
+On Lean 4.32 and newer `auto` is always `incr`: it is fast enough, and unlike
+kimina its checks can be timed out, killed and memory-limited, and it cannot
+answer from oleans older than the ones on disk. On older toolchains `auto`
+picks kimina only when **all** of these hold:
 
 1. an endpoint is known — `LEANMAN_KIMINA_URL`, else the URL `leanman setup`
    recorded for this project, else the kimina `.env`;
 2. if it came from the `.env`, that instance's `LEAN_SERVER_PROJECT_DIR` equals
    this project root — one kimina serves exactly one project, and checking
    against another project's environment yields confident, wrong answers;
-3. the port answers a plain GET.
+3. the port answers a plain GET;
+4. kimina would read this file's header the way Lean does — see *kimina does
+   not check the file as written* below. If not, `auto` uses `lean` for that
+   file and says why.
 
 Otherwise it uses `lean`. To disable kimina for one project permanently,
 delete `$LEANMAN_HOME/proj/<slug>/kimina.url` — but note a matching `.env`
@@ -196,10 +230,73 @@ and were not.
 | situation | use |
 |---|---|
 | ordinary proof iteration | `auto` (nothing to pass) |
-| the proof might not terminate — unbounded `decide`, deep `simp`, recursion with no visible fuel | `--backend lean` |
-| right after `leanman build`, before the manager has restarted kimina | `--backend lean` — the REPL still holds the previous oleans |
-| a bulk run where the ~1.1s difference actually matters and a wrong backend must not pass unnoticed | `--backend kimina` |
-| worker running inside the codex sandbox | nothing — `auto` already resolves to `lean` |
+| the proof might not terminate — unbounded `decide`, deep `simp`, recursion with no visible fuel | Lean 4.32+: nothing, `incr` is killable. Older: `--backend lean` |
+| right after `leanman build`, before the manager has restarted kimina | Lean 4.32+: nothing. Older: `--backend lean` — the REPL still holds the previous oleans |
+| a bulk run where kimina's ~0.2s actually matters and a wrong backend must not pass unnoticed | `--backend kimina` |
+| you want the reference path, with no experimental Lean feature involved | `--backend lean` |
+| worker running inside the codex sandbox | nothing — `auto` already resolves to a direct backend |
+
+## The incr backend: header snapshots
+
+`lean --incr-header-save` writes the state after a file's imports to disk and
+`lean --incr-load` starts from it. leanman keeps one snapshot per project,
+toolchain and **exact header**, creates it on first use, and reuses it for
+every later check with that header. Everything after the imports is elaborated
+and kernel-checked as in a plain run, so verdicts and messages are the same.
+
+Measured on a Lean 4.33 + Mathlib project, file starting with `import Mathlib`:
+
+| | plain `lean` | `incr` |
+|---|---|---|
+| one check | 3.1s | 0.7s |
+| 8 concurrent checks, wall time | 5.1s | 1.9s |
+| resident memory of the check | 6.7 GB | 2.4 GB |
+| creating the snapshot (once) | — | 12–15s, 313 MB on disk |
+
+The verdict line and `--json` report what happened as `snapshot`:
+
+```
+hit      a valid snapshot was used
+created  none existed, or it was stale: this check made one and used it
+busy     another job is creating it right now: ran without, no waiting
+failed   it could not be created (retried after 10 minutes): ran without
+retry    lean died while using it without reporting an error: the snapshot
+         was dropped and the check run again without
+off      backend lean
+```
+
+**Give every worker of a fan-out the same header lines.** Lean reuses a
+snapshot only when the header — the imports plus any comment before or between
+them — is identical byte for byte. A file with another import list, or another
+comment above the imports, gets its own snapshot: with Mathlib that is another
+~15s and ~313 MB. At most `LEANMAN_SNAP_MAX` (default 4) are kept per project,
+least recently used dropped first.
+
+**Why it is safe to rely on.** Upstream calls these flags plumbing: lean does
+not check that a snapshot still matches the oleans it points into, and loading
+a stale one crashes (measured: SIGSEGV after a rebuild that moved objects) or
+reads other data. leanman therefore records every file a snapshot depends on
+(size, mtime, inode) and re-checks all of them before each load, under the
+shared lock that excludes a `leanman build`. One changed file and the snapshot
+is thrown away and rebuilt — so nothing has to be restarted after a library
+rebuild. And when lean exits abnormally while using a snapshot, without
+blaming the file, that run is not allowed to decide: it is repeated without.
+
+Costs to know about:
+
+- The first check with a new header pays for the creation. That time is
+  bounded by `LEANMAN_SNAP_TIMEOUT` (default 120s) and is **not** charged to
+  `LEANMAN_TIMEOUT`; creation may use twice `LEANMAN_MEMORY`.
+- Checking the dependency files costs ~0.1s per check on a Mathlib-sized
+  import closure (52,000 files).
+- Snapshots live in `LEANMAN_HOME`. Where `/tmp` is a tmpfs they occupy RAM.
+- lean is started with address randomisation off, because a snapshot loads
+  2–3x slower whenever its preferred address is taken (measured 0.45s against
+  1.2s, about every second run). A Lean file can already run arbitrary code
+  through `#eval`, so no boundary is given up.
+- The flags are marked EXPERIMENTAL upstream. `LEANMAN_BACKEND=lean` switches
+  the whole mechanism off. As before, final acceptance of a project rests on
+  `leanman build` (plus `lake check`), not on any single check.
 
 ## The one thing a timeout cannot do on the kimina backend
 
@@ -211,9 +308,33 @@ server, and while it does, every other agent's checks slow down roughly 10x
 (measured: 210ms → 2833ms, recovering once the REPL is free).
 
 So when a proof might not terminate — an unbounded `decide`, a deep `simp`, a
-recursion with no obvious fuel — run it with **`--backend lean`**. You pay
-~1.1s more per check and get a timeout that actually kills the work. Reserve
-the kimina backend for proofs you expect to converge.
+recursion with no obvious fuel — run it on a direct backend: `incr`, or
+**`--backend lean`** where the toolchain has no snapshots. You pay ~1.1s more
+per check there and get a timeout that actually kills the work. Reserve the
+kimina backend for proofs you expect to converge.
+
+On Lean 4.32 and newer `auto` never picks kimina, so this section applies only
+to older toolchains and to an explicit `--backend kimina`.
+
+## kimina does not check the file as written
+
+kimina splits a snippet into header and body itself, and two of its rules
+change the verdict. Both were measured against a running server:
+
+- Only the leading run of blank and `import ` lines is the header. An import
+  below a comment or a copyright block stays in the body, where Lean rejects
+  it with `invalid 'import' command` — an error for a file that is green.
+- Every `import Mathlib.X` is replaced by a single `import Mathlib`. In a
+  project that never built all of Mathlib (pss-proof builds only what it
+  imports) that header fails, kimina does not say so, and the body is judged
+  without Mathlib: `import Mathlib.Tactic` plus an `omega` proof is green on
+  `lean` and `unexpected token '+'` on kimina.
+
+So `auto` sends such a file to `lean` instead and prints the reason, and
+`--backend kimina` refuses it with exit 3. Where all of Mathlib *is* built,
+the second rule works the other way and leanman cannot detect it: kimina
+checks against more imports than the file names, so a file that forgot an
+import can be green on kimina and still fail to compile on its own.
 
 ## Driving `codex:rescue` as a worker
 
@@ -241,8 +362,11 @@ Leave `--model` and `--effort` unset; they come from `~/.codex/config.toml`.
 | `/proc/<pid>/environ`, `kill`, `setsid`, `timeout`, `flock` | allowed |
 | `leanman` on `PATH` | yes — `~/bin` is on the sandbox PATH |
 
-So a codex worker runs `leanman check` unchanged: `auto` resolves to `lean`,
-and the exit codes match a host run exactly (verified 0/1/2 on both sides).
+So a codex worker runs `leanman check` unchanged: `auto` resolves to a direct
+backend, and the exit codes match a host run exactly (verified 0/1/2 on both
+sides with the `lean` backend). `incr` needs nothing beyond writes to `/tmp`;
+`tests/run.sh` runs it under bubblewrap with a read-only project tree and no
+network, but it has not been run under the codex sandbox itself yet.
 `LEANMAN_HOME` defaults into `/tmp` precisely so this works.
 
 ### Prompt template
@@ -252,7 +376,12 @@ Work in <WORKDIR>. The Lean project is <PROJECT> and is READ-ONLY to you:
 never edit a file inside it. Do not run `lake build`, `lake env lean`, or
 `lean` directly — `leanman check` is your ONLY way to verify anything.
 
-Write your proof file as <WORKDIR>/<name>.lean and verify it with exactly:
+Write your proof file as <WORKDIR>/<name>.lean. Begin it with exactly these
+lines, and put nothing above them:
+
+    <HEADER LINES, e.g. import Mathlib>
+
+Verify it with exactly:
 
     leanman check -m <agent-label> -C <PROJECT> <name>.lean; echo "exit=$?"
 
@@ -264,6 +393,9 @@ Judge the result by the EXIT CODE, never by the output:
 Iterate until exit 0. Report the final file contents and the last exit code.
 If you cannot reach exit 0, say so plainly — do not claim success.
 ```
+
+The fixed header lines are what lets every worker share one snapshot; see
+*The incr backend* above.
 
 ### Behaviour to expect
 
@@ -307,7 +439,9 @@ same work under `leanman build`'s exclusive lock finishes in seconds.
 Memory is the practical ceiling, and it is mild. Each `lean` process shows
 ~3.3 GB RSS, but that is the mmap'd Mathlib olean set counted once per process;
 the marginal cost is **~330 MB per concurrent check**, linear. On a 28-core /
-31 GB box, CPU binds long before memory.
+31 GB box, CPU binds long before memory. The `LEANMAN_MEMORY` watchdog compares
+against that RSS figure, mmap'd oleans included, which is why its default is
+as high as 8192 MB.
 
 ## Mechanism
 
@@ -325,6 +459,15 @@ the marginal cost is **~330 MB per concurrent check**, linear. On a 28-core /
   `lean-toolchain` and `lake-manifest.json`, and bypasses `lake` entirely
   afterwards: 1.8s → 1.4s per check. `leanman build` re-derives the cache on
   success, so the entry after a build is fresh rather than merely invalidated.
+- **Verdict from message kinds.** The direct backends run `lean --json` and
+  rebuild the usual text from the messages, so the output reads like a bare
+  `lean FILE`. Exit 1 is decided by a message of kind `hasSorry`; the match on
+  the warning's wording remains only as a second check, and as the only one on
+  toolchains before 4.8, which have no `--json`.
+- **Watchdog.** The runner polls lean's resident set size and its run time
+  every 10–250 ms and returns the moment lean exits, so the limits add no
+  delay to a check. Lean's own `-M` is consulted only inside the kernel and
+  does not stop an elaborator that is eating memory.
 - **State in `/tmp`.** `LEANMAN_HOME` defaults to `/tmp/leanman-<uid>` because
   the codex sandbox can write `/tmp` but not `~/.cache`. Everything there is
   regenerable; losing it costs one `leanman setup`.
@@ -343,21 +486,47 @@ several projects an unconditional reminder is worse than none: the only kimina
 in sight usually belongs to somebody else's project, and restarting it breaks
 their agents.
 
+The `incr` backend needs none of this: its snapshots are checked against the
+oleans before every load and rebuilt when they differ.
+
 ## Env overrides
 
 ```
 LEANMAN_HOME            state dir            (default /tmp/leanman-<uid>)
 LEANMAN_TIMEOUT         check timeout, secs  (default 300)
 LEANMAN_BUILD_TIMEOUT   build timeout, secs  (default 3600)
-LEANMAN_BACKEND         auto | kimina | lean (default auto)
+LEANMAN_BACKEND         auto | incr | kimina | lean (default auto)
 LEANMAN_PROJECT         project root, overrides the recorded default
 LEANMAN_KIMINA_URL      force this endpoint, skipping the project match
 LEANMAN_KIMINA_ENV      kimina .env to read  (default ~/proofs/pss-proof/kimina-lean-server/.env)
 LEANMAN_MEMO            default memo for -m
+LEANMAN_MEMORY          max resident memory of a direct check, MB (default 8192; 0 = off)
+LEANMAN_SNAP_MAX        snapshots kept per project (default 4)
+LEANMAN_SNAP_TIMEOUT    secs allowed for creating one snapshot (default 120)
 ```
+
+## What upstream Lean offers
+
+Compared against Lean 4.36.0-rc2 (November 2026). leanman uses what exists
+upstream and supplies what does not:
+
+| upstream | state | in leanman |
+|---|---|---|
+| `lean --json`, message kind `hasSorry` | since 4.8 / 4.15 | used for the verdict |
+| `lean -E hasSorry` | exit 1 for a sorry and for an error alike; exit 0 before 4.31 | cannot give a three-way verdict |
+| `lean -M` | enforced only at kernel check points | own watchdog on the resident set size |
+| wall-clock timeout | none (`-T` counts allocations) | `LEANMAN_TIMEOUT` |
+| `lean --incr-header-save` / `--incr-load` | 4.32, experimental, no validity check | the `incr` backend, with the validity check added |
+| a lock between `lake build`s | `lake.lock`, disabled since 2023 | shared / exclusive lock |
+| job handles, ps, kill | none | leanman-id |
+| `lake check`, `lake comparator` | 4.35: kernel replay and axiom audit of a whole project | a complement: use it for final acceptance |
+| Lean Beam (`lean-beam`, bundled from 4.36) | a resident language server for agents: goals, trying tactics in place | a complement for editing files inside the project. Not a verdict: the file must lie inside the workspace, the CLI needs loopback TCP, and `save_ready` is true with a sorry left |
 
 ## Requirements
 
 Linux `/proc`, bash, coreutils, `setsid`, `timeout`, `flock`, `md5sum`,
 `python3`, and `lake`/`lean` on PATH. Nothing project-specific is hardcoded;
 the project is found by walking up to a `lakefile.lean` / `lakefile.toml`.
+
+`tests/run.sh` builds a throwaway project for every installed toolchain and
+runs the regression tests against it (about half a minute per toolchain).
