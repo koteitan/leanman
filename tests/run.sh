@@ -511,6 +511,40 @@ test_shared() {
     || bad "p5 links the store without a copy" "$(readlink "$P5/.lake/packages/dep" 2>&1)"
   expect_rc "build p5 against the store" 0 "$LM" build -C "$P5"
 
+  # a package in a subdirectory of its repository (manifest subDir, like pss):
+  # its outputs are .lake/packages/<name>/<subDir>/.lake/build
+  local D2="$B/subrepo" P6="$B/p6" P7="$B/p7" sentry
+  mkdir -p "$D2/lean"
+  printf '%s\n' "$tc" > "$D2/lean/lean-toolchain"
+  printf 'name = "sub"\n\n[[lean_lib]]\nname = "Sub"\n' > "$D2/lean/lakefile.toml"
+  printf 'def Sub.v : Nat := 3\n' > "$D2/lean/Sub.lean"
+  ( cd "$D2" && git init -q -b main && git add -A \
+      && git -c user.name=t -c user.email=t@t commit -q -m sub ) || { bad "sub repo" "git failed"; return; }
+  for p in "$P6" "$P7"; do
+    mkdir -p "$p"
+    printf '%s\n' "$tc" > "$p/lean-toolchain"
+    printf 'name = "ps"\ndefaultTargets = ["Ps"]\n\n[[require]]\nname = "sub"\ngit = "%s"\nrev = "main"\nsubDir = "lean"\n\n[[lean_lib]]\nname = "Ps"\n' "$D2" > "$p/lakefile.toml"
+    printf 'import Sub\n\ntheorem ps_v : Sub.v = 3 := rfl\n' > "$p/Ps.lean"
+    expect_rc "build $(basename "$p") with a subDir dependency" 0 "$LM" build -C "$p"
+  done
+  if [ -d "$P6/.lake/packages/sub/lean/.lake/build" ]; then
+    expect_rc "clean a subDir package" 0 "$LM" clean -C "$P6" sub
+    [ ! -e "$P6/.lake/packages/sub/lean/.lake/build" ] && [ -d "$P6/.lake/build" ] \
+      && ok "it removed sub/lean/.lake/build and nothing else" \
+      || bad "it removed sub/lean/.lake/build and nothing else"
+    expect_rc "rebuild after cleaning the subDir package" 0 "$LM" build -C "$P6"
+    expect_rc "share a subDir package" 0 "$LM" share -C "$P6" sub
+    sentry=$(readlink "$P6/.lake/packages/sub")
+    h=$(find "$P7/.lake/packages/sub/lean/.lake/build" -name 'Sub.olean.hash' | head -1)
+    [ -n "$h" ] && printf '0123456789abcdef' > "$h"
+    expect_rc "share compares a subDir package's own build" 0 "$LM" share -C "$P7" sub
+    [ "$(readlink "$P7/.lake/packages/sub")" = "$sentry.2" ] \
+      && ok "a differing subDir build becomes a variant" \
+      || bad "a differing subDir build becomes a variant" "$(readlink "$P7/.lake/packages/sub")"
+  else
+    bad "subDir fixture builds under sub/lean/.lake/build" "$(ls "$P6/.lake/packages/sub" 2>&1)"
+  fi
+
   # a whole .lake/packages linked to another project's: shared AND writable
   mkdir -p "$P3/.lake"
   cp "$P2/lean-toolchain" "$P2/lakefile.toml" "$P2/lake-manifest.json" "$P2/Pr.lean" "$P3/"
@@ -521,6 +555,44 @@ test_shared() {
     && ok "p3 has its own packages dir linking the store" \
     || bad "p3 has its own packages dir linking the store"
   expect_rc "build p3" 0 "$LM" build -C "$P3"
+
+  # auto-share: a local package NAMED mathlib stands in for Mathlib here
+  local DM="$B/mathlibrepo" P8="$B/p8" P9="$B/p9" W="$B/work" mentry
+  mkdir -p "$DM" "$W"
+  printf '%s\n' "$tc" > "$DM/lean-toolchain"
+  printf 'name = "mathlib"\n\n[[lean_lib]]\nname = "Mathlib"\n' > "$DM/lakefile.toml"
+  printf 'def Mathlib.v : Nat := 5\n' > "$DM/Mathlib.lean"
+  ( cd "$DM" && git init -q -b main && git add -A \
+      && git -c user.name=t -c user.email=t@t commit -q -m m ) || { bad "mathlib repo" "git failed"; return; }
+  for p in "$P8" "$P9"; do
+    mkdir -p "$p"
+    printf '%s\n' "$tc" > "$p/lean-toolchain"
+    printf 'name = "pm"\ndefaultTargets = ["Pm"]\n\n[[require]]\nname = "mathlib"\ngit = "%s"\nrev = "main"\n\n[[lean_lib]]\nname = "Pm"\n' "$DM" > "$p/lakefile.toml"
+    printf 'import Mathlib\n\ntheorem pm_v : Mathlib.v = 5 := rfl\n' > "$p/Pm.lean"
+  done
+  printf 'import Mathlib\n\ntheorem w_v : Mathlib.v = 5 := rfl\n' > "$W/m.lean"
+  expect_rc "build with LEANMAN_AUTO_SHARE=0" 0 env LEANMAN_AUTO_SHARE=0 "$LM" build -C "$P8"
+  [ -d "$P8/.lake/packages/mathlib" ] && [ ! -L "$P8/.lake/packages/mathlib" ] \
+    && ok "opting out keeps the own copy" || bad "opting out keeps the own copy"
+  run env LEANMAN_AUTO_SHARE=0 "$LM" check -C "$P8" "$W/m.lean"
+  [ "$RC" = 0 ] && ! printf '%s' "$ERR" | grep -q 'own 7' && ok "opting out silences the check notice" \
+    || bad "opting out silences the check notice" "exit $RC :: $(tail_err)"
+  run "$LM" check -C "$P8" "$W/m.lean"
+  [ "$RC" = 0 ] && printf '%s' "$ERR" | grep -q "leanman share -C $P8" && ok "check notes an own mathlib copy" \
+    || bad "check notes an own mathlib copy" "exit $RC :: $(tail_err)"
+  run "$LM" build -C "$P8"
+  [ "$RC" = 0 ] && [ -L "$P8/.lake/packages/mathlib" ] && printf '%s' "$ERR" | grep -q 'auto-share' \
+    && ok "build shares mathlib by default" || bad "build shares mathlib by default" "exit $RC :: $(tail_err)"
+  mentry=$(readlink "$P8/.lake/packages/mathlib")
+  run "$LM" check -C "$P8" "$W/m.lean"
+  [ "$RC" = 0 ] && ! printf '%s' "$ERR" | grep -q 'own 7' && ok "no notice once shared" \
+    || bad "no notice once shared" "exit $RC :: $(tail_err)"
+  expect_rc "build a second project" 0 "$LM" build -C "$P9"
+  [ "$(readlink "$P9/.lake/packages/mathlib")" = "$mentry" ] && ok "its build links the same entry" \
+    || bad "its build links the same entry" "$(readlink "$P9/.lake/packages/mathlib")"
+  run "$LM" build -C "$P9"
+  [ "$RC" = 0 ] && ! printf '%s' "$ERR" | grep -q 'auto-share' && ok "nothing to share: build stays quiet" \
+    || bad "nothing to share: build stays quiet" "exit $RC :: $(tail_err)"
 
   # the unshare hint appears for a write the store refused, and only then
   printf 'theorem pr_bad : Dep.v = 8 := rfl\n' >> "$P1/Pr.lean"

@@ -62,7 +62,10 @@ Several agents proving Lean lemmas at the same time hit five distinct walls.
   hashes, and one built differently (Mathlib rebuilt locally vs. from
   `lake exe cache get`) becomes a variant, so sharing never puts a project out
   of date. `leanman clean` deletes only the project's own build; `leanman
-  unshare` takes a writable copy back before a Mathlib update.
+  unshare` takes a writable copy back before a Mathlib update. `leanman build`
+  and `setup` share automatically after a success and `check` notes an own
+  copy (`LEANMAN_AUTO_SHARE=0` turns both off); a fresh git worktree should
+  run `leanman share` before its first build, which then downloads nothing.
 
 ## Design notes
 

@@ -1,6 +1,6 @@
 ---
 name: leanman
-description: Check Lean 4 proof files safely from many agents at once, kill runaway checks by handle, and keep the read-only Mathlib store that projects share. ALWAYS use this instead of bare `lake build`, bare `lean file.lean`, raw curl to kimina-lean-server, `pkill -f lean`, and instead of bare `lake clean` (use `leanman clean`) or `lake update` / `lake exe cache get` in a project whose packages are shared (`leanman unshare` first). Triggers whenever you would verify a Lean file, when several agents check proofs concurrently, when a check hangs and must be killed, when a worker runs inside the codex sandbox where kimina-lean-server is unreachable, when you would clean, update or bump Mathlib / the toolchain of a project, when a build fails with "permission denied" under ~/lean-shared, or when a new Mathlib project is set up. Each job gets a short leanman-id (a leanman handle, not a PID); kill it by leanman-id from anywhere.
+description: Check Lean 4 proof files safely from many agents at once, kill runaway checks by handle, and keep the read-only Mathlib store that projects share. ALWAYS use this instead of bare `lake build`, bare `lean file.lean`, raw curl to kimina-lean-server, `pkill -f lean`, and instead of bare `lake clean` (use `leanman clean`) or `lake update` / `lake exe cache get` in a project whose packages are shared (`leanman unshare` first). Triggers whenever you would verify a Lean file, when several agents check proofs concurrently, when a check hangs and must be killed, when a worker runs inside the codex sandbox where kimina-lean-server is unreachable, when you would clean, update or bump Mathlib / the toolchain of a project, when a build fails with "permission denied" under ~/lean-shared, when a new Mathlib project is set up, or when a git worktree of a Mathlib project is created (run `leanman share` in it before the first build). Each job gets a short leanman-id (a leanman handle, not a PID); kill it by leanman-id from anywhere.
 ---
 
 [English](README.md) | [Japanese](README-ja.md)
@@ -67,8 +67,10 @@ NOT a system PID.
 
 - **Share / unshare (manager only)**: `leanman share [-C PROJECT]` links
   Mathlib and the packages it pins to the read-only store in `~/lean-shared`;
-  `leanman unshare [-C PROJECT] [PKG...]` takes own, writable copies back. See
-  *Shared packages* below.
+  `leanman unshare [-C PROJECT] [PKG...]` takes own, writable copies back.
+  `leanman build` / `setup` share automatically after a success. **Run
+  `leanman share -C <worktree>` right after every `git worktree add`, before
+  the first build.** See *Shared packages* below.
 
 ## Read the exit code, never the output
 
@@ -228,7 +230,8 @@ project goes out of date by being shared.
 | clean this project's build | `leanman clean -C P` |
 | clean an own-copy dependency | `leanman clean -C P pss` |
 | update Mathlib / bump the toolchain of P | `leanman unshare -C P` → `lake update` (or edit `lean-toolchain`) → `lake exe cache get` → `leanman build -C P` → `leanman share -C P` |
-| a new Mathlib project | create it as usual; once its first `leanman build` succeeded, `leanman share -C P`. If its manifest pins a stored revision before anything is downloaded, `leanman share -C P` links the store right away, and the download is skipped |
+| a new git worktree of a Mathlib project | right after `git worktree add`, BEFORE any build or check: `leanman share -C <worktree>/<lean dir>`. `.lake/` is git-ignored but `lake-manifest.json` is tracked, so the worktree has the manifest and no packages: share links everything from the store and nothing is downloaded. Skip it and the first build clones Mathlib and fetches its cache, ~7 GB per worktree (that is how most of the old 22 copies came about) |
+| a new Mathlib project | create it as usual. `leanman build` shares its Mathlib after the first successful build by itself (see *Automatic share* below). If its manifest already pins a stored revision before anything is downloaded, run `leanman share -C P` first and the download is skipped |
 | `permission denied` under `~/lean-shared` during a build | the build wanted to change a shared package. Do not chmod. `leanman unshare -C P <package>` and build again; `leanman build` prints this hint itself |
 | share a project's own dependency too | `leanman share -C P pss` (it then needs `unshare` before every `lake update pss`) |
 
@@ -239,6 +242,26 @@ and fails fast with exit 3 if a `leanman build` / `check` holds it. A whole
 `.lake/packages` symlinked to another project's (the old way of sharing) is
 turned into the project's own directory first, since that arrangement is
 shared AND writable.
+
+### Automatic share, and the own-copy note
+
+- **`leanman build` and `leanman setup` share by themselves.** After a
+  successful build they run `leanman share --auto`: Mathlib and the packages
+  it pins are moved into the store or linked to it, exactly as `leanman
+  share` would. It prints something only when it did something or could not
+  (and why), and it never changes the build's exit code.
+- **`leanman check` notes an own copy.** When Mathlib in the project is a
+  real directory instead of a link, every check prints
+  `note: mathlib here is an own 7–11 GB copy …  the manager should run:
+  leanman share -C P`. A worker cannot fix that (it must not touch the
+  project); report it to the manager.
+- **Opt out with `LEANMAN_AUTO_SHARE=0`**: no automatic share and no note.
+  For a manager that keeps an own copy on purpose for a while — e.g. while
+  patching Mathlib locally. A copy with local modifications is never shared
+  anyway.
+- Neither helps an agent that runs bare `lake build` / `lake env` in a fresh
+  worktree: that downloads before leanman is ever involved. Hence the
+  worktree rule above.
 
 A store entry no project links to any more can be deleted by hand
 (`chmod -R u+w DIR && rm -rf DIR`) — check with
@@ -579,6 +602,8 @@ LEANMAN_MEMORY          max resident memory of a direct check, MB (default 8192;
 LEANMAN_SNAP_MAX        snapshots kept per project (default 4)
 LEANMAN_SNAP_TIMEOUT    secs allowed for creating one snapshot (default 120)
 LEANMAN_SHARED          the read-only package store (default ~/lean-shared)
+LEANMAN_AUTO_SHARE      1 (default): build/setup share after a success, check notes
+                        an own Mathlib copy; 0: neither
 ```
 
 ## What upstream Lean offers

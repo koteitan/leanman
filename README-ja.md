@@ -75,7 +75,11 @@
      別の版（variant）として格納するので、共有によって project が out-of-date に
      なることはありません。`leanman clean` はその project 自身の build だけを
      消し、Mathlib と共有パッケージは拒否します。Mathlib を更新するときは
-     `leanman unshare` で書き込み可能なコピーに戻します。
+     `leanman unshare` で書き込み可能なコピーに戻します。`leanman build` と
+     `setup` は成功後に自動で share し、`check` は自前のコピーがあれば注意を
+     出します（`LEANMAN_AUTO_SHARE=0` で両方とも止まります）。新しい git
+     worktree では最初の build の前に `leanman share` を実行すれば、何も
+     ダウンロードせずにストアへリンクされます。
 
 ## バックエンドの使い分け
 
