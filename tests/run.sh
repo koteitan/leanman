@@ -410,7 +410,131 @@ else
 fi
 cleanup() {
   [ -n "$STUB_PID" ] && kill "$STUB_PID" 2>/dev/null
-  [ -n "${KEEP:-}" ] && echo "kept: $TMP" || rm -rf "$TMP"
+  # the share tests leave a read-only store behind
+  [ -n "${KEEP:-}" ] && echo "kept: $TMP" || { chmod -R u+w "$TMP" 2>/dev/null; rm -rf "$TMP"; }
+}
+
+# ---- share / unshare / clean: the read-only package store -----------------
+# A local git repository stands in for Mathlib: two projects require it, share
+# it, and every destructive command is run against the shared copy.
+test_shared() {
+  local tc="$1" tag; tag=$(printf '%s' "$tc" | tr -c 'A-Za-z0-9._' '-')
+  local B="$TMP/$tag/shared-test" D P1 P2 P3 n0 n1 entry p
+  D="$B/deprepo"; P1="$B/p1"; P2="$B/p2"; P3="$B/p3"
+  export LEANMAN_HOME="$B/home" LEANMAN_SHARED="$B/store"
+  mkdir -p "$LEANMAN_HOME" "$D"
+  echo "== share / unshare / clean ($tc)"
+
+  printf '%s\n' "$tc" > "$D/lean-toolchain"
+  printf 'name = "dep"\n\n[[lean_lib]]\nname = "Dep"\n' > "$D/lakefile.toml"
+  printf 'def Dep.v : Nat := 7\n' > "$D/Dep.lean"
+  ( cd "$D" && git init -q -b main && git add -A \
+      && git -c user.name=t -c user.email=t@t commit -q -m dep ) || { bad "dep repo" "git failed"; return; }
+  for p in "$P1" "$P2"; do
+    mkdir -p "$p"
+    printf '%s\n' "$tc" > "$p/lean-toolchain"
+    printf 'name = "pr"\ndefaultTargets = ["Pr"]\n\n[[require]]\nname = "dep"\ngit = "%s"\nrev = "main"\n\n[[lean_lib]]\nname = "Pr"\n' "$D" > "$p/lakefile.toml"
+    printf 'import Dep\n\ntheorem pr_v : Dep.v = 7 := rfl\n' > "$p/Pr.lean"
+    expect_rc "build $(basename "$p") with its own dep copy" 0 "$LM" build -C "$p"
+  done
+
+  expect_rc "share moves the first copy into the store" 0 "$LM" share -C "$P1" dep
+  entry=$(readlink "$P1/.lake/packages/dep")
+  [ -d "$entry" ] && case "$entry" in "$LEANMAN_SHARED"/*) true ;; *) false ;; esac \
+    && ok "p1 dep is a link into the store" || bad "p1 dep is a link into the store" "$entry"
+  [ ! -w "$entry" ] && [ ! -w "$entry/.lake/build" ] && ok "store entry is read-only" \
+    || bad "store entry is read-only"
+  expect_rc "share links the second project" 0 "$LM" share -C "$P2" dep
+  [ "$(readlink "$P2/.lake/packages/dep")" = "$entry" ] && ok "p2 links the same entry" \
+    || bad "p2 links the same entry" "$(readlink "$P2/.lake/packages/dep")"
+  run "$LM" share -C "$P2" dep
+  [ "$RC" = 0 ] && printf '%s' "$OUT" | grep -q 'already shared' && ok "share is idempotent" \
+    || bad "share is idempotent" "$OUT"
+
+  n0=$(find "$entry" | wc -l)
+  : > "$B/marker"; sleep 1
+  expect_rc "build against the read-only store" 0 "$LM" build -C "$P1"
+  [ -z "$(find "$entry" -newer "$B/marker" | head -1)" ] && ok "a build writes nothing into the store" \
+    || bad "a build writes nothing into the store" "$(find "$entry" -newer "$B/marker" | head -3)"
+
+  ( cd "$P2" && lake clean >/dev/null 2>&1 )
+  n1=$(find "$entry" | wc -l)
+  [ "$n0" = "$n1" ] && ok "bare lake clean cannot empty the store" \
+    || bad "bare lake clean cannot empty the store" "$n0 -> $n1"
+  rm -rf "$P2/.lake/packages/dep/" 2>/dev/null
+  n1=$(find "$entry" | wc -l)
+  [ "$n0" = "$n1" ] && ok "rm -rf through the link cannot empty the store" \
+    || bad "rm -rf through the link cannot empty the store" "$n0 -> $n1"
+
+  expect_rc "clean refuses a shared package" 3 "$LM" clean -C "$P1" dep
+  expect_rc "clean refuses mathlib" 3 "$LM" clean -C "$P1" mathlib
+  expect_rc "clean removes the project's own build" 0 "$LM" clean -C "$P1"
+  [ ! -e "$P1/.lake/build" ] && [ "$(find "$entry" | wc -l)" = "$n0" ] \
+    && ok "clean left the store alone" || bad "clean left the store alone"
+  expect_rc "rebuild after clean" 0 "$LM" build -C "$P1"
+
+  expect_rc "share refuses when no package is named and there is no mathlib" 3 "$LM" share -C "$P2"
+  expect_rc "unshare takes an own copy" 0 "$LM" unshare -C "$P2" dep
+  [ -d "$P2/.lake/packages/dep" ] && [ ! -L "$P2/.lake/packages/dep" ] && [ -w "$P2/.lake/packages/dep" ] \
+    && ok "unshared copy is a writable directory" || bad "unshared copy is a writable directory"
+  expect_rc "build with the unshared copy" 0 "$LM" build -C "$P2"
+  expect_rc "share again after unshare" 0 "$LM" share -C "$P2" dep
+  [ "$(readlink "$P2/.lake/packages/dep")" = "$entry" ] && ok "re-shared onto the same entry" \
+    || bad "re-shared onto the same entry"
+  run "$LM" doctor -C "$P2"
+  printf '%s' "$OUT" | grep -q 'packages  *1 read-only' && ok "doctor counts the shared package" \
+    || bad "doctor counts the shared package" "$(printf '%s' "$OUT" | grep packages)"
+
+  # a copy whose Lake hashes differ (built differently) becomes a variant
+  local P4="$B/p4" h
+  mkdir -p "$P4"
+  cp "$P2/lean-toolchain" "$P2/lakefile.toml" "$P2/Pr.lean" "$P4/"
+  expect_rc "build p4 with its own dep copy" 0 "$LM" build -C "$P4"
+  h=$(find "$P4/.lake/packages/dep/.lake/build" -name 'Dep.olean.hash' | head -1)
+  if [ -n "$h" ]; then
+    printf '0123456789abcdef' > "$h"
+    expect_rc "share stores a differently built copy" 0 "$LM" share -C "$P4" dep
+    [ "$(readlink "$P4/.lake/packages/dep")" = "$entry.2" ] && [ ! -w "$entry.2" ] \
+      && ok "it became read-only variant .2" || bad "it became read-only variant .2" "$(readlink "$P4/.lake/packages/dep")"
+    [ "$(readlink "$P2/.lake/packages/dep")" = "$entry" ] && ok "other projects keep the first copy" \
+      || bad "other projects keep the first copy"
+  else
+    bad "p4 has Dep.olean.hash" "no hash file under $P4/.lake/packages/dep"
+  fi
+
+  # a new project that has downloaded nothing yet links the store directly
+  local P5="$B/p5"
+  mkdir -p "$P5"
+  cp "$P2/lean-toolchain" "$P2/lakefile.toml" "$P2/lake-manifest.json" "$P2/Pr.lean" "$P5/"
+  expect_rc "share links a project that downloaded nothing" 0 "$LM" share -C "$P5" dep
+  [ "$(readlink "$P5/.lake/packages/dep")" = "$entry" ] && ok "p5 links the store without a copy" \
+    || bad "p5 links the store without a copy" "$(readlink "$P5/.lake/packages/dep" 2>&1)"
+  expect_rc "build p5 against the store" 0 "$LM" build -C "$P5"
+
+  # a whole .lake/packages linked to another project's: shared AND writable
+  mkdir -p "$P3/.lake"
+  cp "$P2/lean-toolchain" "$P2/lakefile.toml" "$P2/lake-manifest.json" "$P2/Pr.lean" "$P3/"
+  ln -s "$P1/.lake/packages" "$P3/.lake/packages"
+  expect_rc "share gives a linked packages dir its own directory" 0 "$LM" share -C "$P3" dep
+  [ -d "$P3/.lake/packages" ] && [ ! -L "$P3/.lake/packages" ] \
+    && [ "$(readlink "$P3/.lake/packages/dep")" = "$entry" ] \
+    && ok "p3 has its own packages dir linking the store" \
+    || bad "p3 has its own packages dir linking the store"
+  expect_rc "build p3" 0 "$LM" build -C "$P3"
+
+  # the unshare hint appears for a write the store refused, and only then
+  printf 'theorem pr_bad : Dep.v = 8 := rfl\n' >> "$P1/Pr.lean"
+  run "$LM" build -C "$P1"
+  [ "$RC" != 0 ] && ! printf '%s' "$ERR" | grep -q 'leanman unshare' \
+    && ok "an ordinary build error gets no unshare hint" \
+    || bad "an ordinary build error gets no unshare hint" "exit $RC :: $(tail_err)"
+  printf 'import Dep\n\ntheorem pr_v : Dep.v = 7 := rfl\n' > "$P1/Pr.lean"
+  chmod -R u+w "$entry"; printf '\ndef Dep.w : Nat := 8\n' >> "$entry/Dep.lean"; chmod -R a-w "$entry"
+  run "$LM" build -C "$P1"
+  [ "$RC" != 0 ] && printf '%s' "$ERR" | grep -q 'leanman unshare' \
+    && ok "a write refused by the store gets the unshare hint" \
+    || bad "a write refused by the store gets the unshare hint" "exit $RC :: $(tail_err)"
+  unset LEANMAN_SHARED
 }
 
 HAVE_BWRAP=""
@@ -426,6 +550,7 @@ fi
 
 echo "leanman under test: $LM ($("$LM" version))"
 for tc in "${TOOLCHAINS[@]}"; do test_toolchain "$tc"; done
+test_shared "${TOOLCHAINS[0]}"
 
 echo
 echo "passed $pass, failed $fail"

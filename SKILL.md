@@ -1,6 +1,6 @@
 ---
 name: leanman
-description: Check Lean 4 proof files safely from many agents at once, and kill runaway checks by handle. ALWAYS use this instead of bare `lake build`, bare `lean file.lean`, raw curl to kimina-lean-server, and instead of `pkill -f lean`. Triggers whenever you would verify a Lean file, when several agents check proofs concurrently, when a check hangs and must be killed, or when a worker runs inside the codex sandbox where kimina-lean-server is unreachable. Each job gets a short leanman-id (a leanman handle, not a PID); kill it by leanman-id from anywhere.
+description: Check Lean 4 proof files safely from many agents at once, kill runaway checks by handle, and keep the read-only Mathlib store that projects share. ALWAYS use this instead of bare `lake build`, bare `lean file.lean`, raw curl to kimina-lean-server, `pkill -f lean`, and instead of bare `lake clean` (use `leanman clean`) or `lake update` / `lake exe cache get` in a project whose packages are shared (`leanman unshare` first). Triggers whenever you would verify a Lean file, when several agents check proofs concurrently, when a check hangs and must be killed, when a worker runs inside the codex sandbox where kimina-lean-server is unreachable, when you would clean, update or bump Mathlib / the toolchain of a project, when a build fails with "permission denied" under ~/lean-shared, or when a new Mathlib project is set up. Each job gets a short leanman-id (a leanman handle, not a PID); kill it by leanman-id from anywhere.
 ---
 
 [English](README.md) | [Japanese](README-ja.md)
@@ -55,8 +55,20 @@ NOT a system PID.
   started from the current project.
 
 - **Diagnose**: `leanman doctor` — which backend would be used and why, whether
-  this shell is sandboxed, whether the `LEAN_PATH` cache is fresh, and whether
-  this toolchain supports snapshots (and how many are cached).
+  this shell is sandboxed, whether the `LEAN_PATH` cache is fresh, whether
+  this toolchain supports snapshots (and how many are cached), and which
+  packages are shared read-only from the store.
+
+- **Clean (manager only)**: `leanman clean [-C PROJECT]` — deletes THIS
+  project's `.lake/build` and nothing else. `leanman clean PKG` cleans an
+  own-copy package; mathlib and shared packages are refused (exit 3). Never use
+  bare `lake clean`: it empties the build directory of every package in the
+  workspace, Mathlib included.
+
+- **Share / unshare (manager only)**: `leanman share [-C PROJECT]` links
+  Mathlib and the packages it pins to the read-only store in `~/lean-shared`;
+  `leanman unshare [-C PROJECT] [PKG...]` takes own, writable copies back. See
+  *Shared packages* below.
 
 ## Read the exit code, never the output
 
@@ -161,6 +173,15 @@ makes every project on the machine look identical.
 - **Never** use `pkill -f lean` / `pkill -f lake`. A blanket kill hits every
   concurrent agent. `leanman kill <leanman-id>` (or `--all`) is the only
   approved kill path.
+- **Never** run bare `lake clean`. It deletes the build outputs of EVERY
+  package of the workspace, Mathlib included. Use `leanman clean`, which
+  removes only the project's own `.lake/build`. Cleaning Mathlib is forbidden
+  outright: its outputs come from `lake exe cache get`, a rebuild takes hours.
+- **Never** run `lake update`, `lake exe cache get` or a `lean-toolchain` bump
+  in a project with shared packages without `leanman unshare` first, and
+  **never** `chmod` anything under `~/lean-shared`. A "permission denied" there
+  is the store doing its job: the command tried to change what other projects
+  build against. The fix is `leanman unshare`, not write permission.
 - **Never** POST to kimina-lean-server by hand. `leanman check` picks it only
   when it is reachable AND serves this exact project; a hand-rolled curl can
   silently verify against a different project's environment.
@@ -168,6 +189,60 @@ makes every project on the machine look identical.
   their own proof files. When a library really must change, the manager stops
   the fan-out, runs `leanman build`, restarts kimina if one serves the project,
   and resumes.
+
+## Shared packages: the read-only store
+
+A Mathlib project carries 7–11 GB of Mathlib and its dependencies under
+`.lake/packages`. On this machine those copies live once, in a read-only
+store, and every project that pins the same revision links to them:
+
+```
+~/lean-shared/<toolchain>/<package>-<rev12>[.N]/        chmod -R a-w
+<project>/.lake/packages/mathlib  ->  ~/lean-shared/leanprover-lean4-v4.30.0/mathlib-c5ea00351c28
+```
+
+`leanman doctor` shows it as `packages  9 read-only from ~/lean-shared, 2 own
+copies (bmselempattern pss)`. Shared by default are Mathlib and every package
+Mathlib's manifest pins (batteries, aesop, Qq, …). A project's own
+dependencies that are developed alongside it (`pss`, `bmselempattern`, …) stay
+writable copies unless you name them.
+
+**Read-only is the protection, not a convention.** A bare `lake clean`, an
+`rm -rf .lake/packages/mathlib/`, a `lake update` or a `lake exe cache get` run
+in any project fails with `permission denied` instead of deleting or rewriting
+what the other projects use. A normal `lake build` / `leanman build` / `leanman
+check` writes nothing there (verified), so N agents in N projects never
+contend on it.
+
+**Variants `.2`, `.3`.** Two copies of the same Mathlib revision are not always
+interchangeable: Mathlib rebuilt locally and Mathlib from `lake exe cache get`
+agree on every `.olean` but not on some `.olean.private` / `.ilean`, and a
+project built against one is out of date against the other (measured: its own
+modules that import Mathlib need rebuilding). `share` therefore compares Lake's
+content hashes (`*.hash`) and links a project only to a stored copy that agrees
+with its own; a copy that agrees with none is stored as the next variant. No
+project goes out of date by being shared.
+
+| task | do |
+|---|---|
+| clean this project's build | `leanman clean -C P` |
+| clean an own-copy dependency | `leanman clean -C P pss` |
+| update Mathlib / bump the toolchain of P | `leanman unshare -C P` → `lake update` (or edit `lean-toolchain`) → `lake exe cache get` → `leanman build -C P` → `leanman share -C P` |
+| a new Mathlib project | create it as usual; once its first `leanman build` succeeded, `leanman share -C P`. If its manifest pins a stored revision before anything is downloaded, `leanman share -C P` links the store right away, and the download is skipped |
+| `permission denied` under `~/lean-shared` during a build | the build wanted to change a shared package. Do not chmod. `leanman unshare -C P <package>` and build again; `leanman build` prints this hint itself |
+| share a project's own dependency too | `leanman share -C P pss` (it then needs `unshare` before every `lake update pss`) |
+
+`share` skips (exit 1, with the reason) a copy that is not at the manifest's
+revision, has local modifications, or whose own manifest pins other
+dependency revisions than the project. It takes the project's exclusive lock
+and fails fast with exit 3 if a `leanman build` / `check` holds it. A whole
+`.lake/packages` symlinked to another project's (the old way of sharing) is
+turned into the project's own directory first, since that arrangement is
+shared AND writable.
+
+A store entry no project links to any more can be deleted by hand
+(`chmod -R u+w DIR && rm -rf DIR`) — check with
+`find ~/proofs ~/code -type l -lname 'DIR*'` first.
 
 ## Backends
 
@@ -503,6 +578,7 @@ LEANMAN_MEMO            default memo for -m
 LEANMAN_MEMORY          max resident memory of a direct check, MB (default 8192; 0 = off)
 LEANMAN_SNAP_MAX        snapshots kept per project (default 4)
 LEANMAN_SNAP_TIMEOUT    secs allowed for creating one snapshot (default 120)
+LEANMAN_SHARED          the read-only package store (default ~/lean-shared)
 ```
 
 ## What upstream Lean offers

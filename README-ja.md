@@ -11,7 +11,7 @@
 
 ## 解こうとしている問題
 
-複数エージェントが同時に Lean の証明を進めると、性質の違う 4 つの壁に当たります。
+複数エージェントが同時に Lean の証明を進めると、性質の違う 5 つの壁に当たります。
 各問題の直下に、leanman での解決法を示します。
 
 1. **Q1. 同じ project への複数の `lake build` は並行実行できない。** 1 回の build
@@ -56,6 +56,26 @@
      `lean`へ切り替えます（照合を省く強制指定 `LEANMAN_KIMINA_URL` は除く）。また
      `setup` は、既存の共有既定値を `--set-default` なしで別projectへ変更することを
      拒否します。
+
+5. **Q5. project ごとに Mathlib を丸ごと持ち、共有すると壊されやすい。** Mathlib
+   を使う project は `.lake/packages` に 7〜11 GB を持ちます。あるマシンでは 24
+   project が 22 コピー、計 131 GiB を持っていました。1 つにリンクすれば容量は
+   減りますが、どれか 1 つの project で素の `lake clean`（ワークスペース内の全
+   パッケージの build ディレクトリを空にする）や `lake update` を実行すると、
+   他の全 project が使っているものが壊れます。
+
+   - **A5. 共有物は読み取り専用のストアに置き、正規の手段を用意する。**
+     `leanman share` は Mathlib とその manifest が固定するパッケージを
+     `~/lean-shared/<toolchain>/<package>-<rev12>`（`chmod -R a-w`）へ移し、同じ
+     revision の project をすべてそこへリンクします。守っているのは読み取り専用
+     という権限です。素の `lake clean`、リンク越しの `rm -rf`、`lake update` は
+     `permission denied` で失敗して何も消せず、`lake build` と `leanman check` は
+     そこに何も書きません。コピーの同一性は Lake の内容ハッシュで判定し、ビルドの
+     由来が違うもの（手元で再ビルドした Mathlib と `lake exe cache get` のもの）は
+     別の版（variant）として格納するので、共有によって project が out-of-date に
+     なることはありません。`leanman clean` はその project 自身の build だけを
+     消し、Mathlib と共有パッケージは拒否します。Mathlib を更新するときは
+     `leanman unshare` で書き込み可能なコピーに戻します。
 
 ## バックエンドの使い分け
 
@@ -191,7 +211,10 @@ Lean 4.36.0-rc2（2026 年 11 月）と比べた結果です。leanman は本家
 出力、timeout、メモリ上限、kill、および incr backend の作成、再利用、並行実行、
 追い出し、古い snapshot と壊れた snapshot の扱いです。kimina の client は小さな
 スタブ server に対して実行し、worker は bubblewrap（project は読み取り専用、network
-なし）で再現します。toolchain 1 つにつき約 30 秒かかります。
+なし）で再現します。toolchain 1 つにつき約 30 秒かかります。共有ストアは、Mathlib
+の代わりのローカル git リポジトリで検査します。対象は share、variant、ダウンロード
+前のリンク、共有コピーに対する `lake clean` と `rm -rf`、`leanman clean` の拒否、
+unshare、書き込みを拒否されたときの unshare 案内です。
 
 ## isbman との関係
 

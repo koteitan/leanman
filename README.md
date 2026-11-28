@@ -12,7 +12,7 @@ looks the way it does.
 
 ## The problem
 
-Several agents proving Lean lemmas at the same time hit four distinct walls.
+Several agents proving Lean lemmas at the same time hit five distinct walls.
 
 1. **`lake build` is not concurrent.** It writes into `.lake`; two of them
    racing corrupt each other. But *checking* a file writes nothing, so the two
@@ -26,6 +26,12 @@ Several agents proving Lean lemmas at the same time hit four distinct walls.
    Unix-domain socket, not a relay process.
 4. **Killing a stuck check is dangerous.** `pkill -f lean` takes out every
    other agent's work along with the one you meant.
+5. **Every project carries its own Mathlib, and a shared one is fragile.**
+   Each Mathlib project holds 7–11 GB under `.lake/packages`; on one machine
+   24 projects held 22 copies, 131 GiB. Linking them to one copy saves the
+   space, but then a bare `lake clean` in any project — which empties the
+   build directory of every package in the workspace — or a `lake update`
+   destroys what all the others build against.
 
 ## What leanman does
 
@@ -47,6 +53,16 @@ Several agents proving Lean lemmas at the same time hit four distinct walls.
   run at full speed and none can see half-written oleans.
 - Every job carries a **leanman-id**; `leanman ps` lists them and
   `leanman kill <id>` kills exactly one, from any directory.
+- `leanman share` moves Mathlib and the packages it pins into a **read-only
+  store** (`~/lean-shared/<toolchain>/<package>-<rev12>`, `chmod -R a-w`) and
+  links every project at the same revision to it. Read-only is what protects
+  it: a bare `lake clean`, `rm -rf` through the link or `lake update` fails
+  with `permission denied` instead of deleting it, while `lake build` and
+  `leanman check` write nothing there. Copies are matched by Lake's content
+  hashes, and one built differently (Mathlib rebuilt locally vs. from
+  `lake exe cache get`) becomes a variant, so sharing never puts a project out
+  of date. `leanman clean` deletes only the project's own build; `leanman
+  unshare` takes a writable copy back before a Mathlib update.
 
 ## Design notes
 
@@ -150,7 +166,10 @@ toolchain and runs the regression tests against it, in a private
 and for the incr backend creation, reuse, concurrency, eviction, stale and
 damaged snapshots. The kimina client is driven against a small stub server,
 and a worker is simulated with bubblewrap (read-only project tree, no
-network). About half a minute per toolchain.
+network). About half a minute per toolchain. A local git repository standing
+in for Mathlib exercises the store: share, variants, linking before any
+download, `lake clean` and `rm -rf` against the shared copy, `leanman clean`
+refusals, unshare, and the unshare hint after a refused write.
 
 ## Relationship to isbman
 

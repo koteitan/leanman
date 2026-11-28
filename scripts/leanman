@@ -39,6 +39,9 @@
 #   leanman ps                              # every running leanman job
 #   leanman kill <leanman-id> | --all | (no arg = jobs started from cwd)
 #   leanman doctor [-C DIR]                 # what backend would be used, and why
+#   leanman share   [-C DIR] [--force] [PKG...]  # link packages to the read-only store
+#   leanman unshare [-C DIR] [PKG...]       # take an own, writable copy back
+#   leanman clean   [-C DIR] [PKG...]       # delete THIS project's build outputs only
 #   leanman version | -v | --version
 #   leanman help | -h | --help
 #   leanman <command> help                   # help for one subcommand
@@ -65,6 +68,8 @@
 #                       recently used dropped first (default: 4)
 #   LEANMAN_SNAP_TIMEOUT  secs allowed for creating one snapshot; not charged
 #                       to LEANMAN_TIMEOUT (default: 120)
+#   LEANMAN_SHARED      read-only package store used by share / unshare
+#                       (default: ~/lean-shared)
 #
 # State lives under LEANMAN_HOME, which defaults to /tmp because that is
 # writable from inside the codex sandbox while ~/.cache is not. Everything
@@ -72,7 +77,7 @@
 
 set -u
 
-LEANMAN_VERSION="1.0.2"
+LEANMAN_VERSION="1.0.3"
 
 LEANMAN_HOME="${LEANMAN_HOME:-/tmp/leanman-$(id -u)}"
 LEANMAN_TIMEOUT="${LEANMAN_TIMEOUT:-300}"
@@ -82,6 +87,7 @@ LEANMAN_MEMORY="${LEANMAN_MEMORY:-8192}"
 LEANMAN_SNAP_MAX="${LEANMAN_SNAP_MAX:-4}"
 LEANMAN_SNAP_TIMEOUT="${LEANMAN_SNAP_TIMEOUT:-120}"
 LEANMAN_KIMINA_ENV="${LEANMAN_KIMINA_ENV:-$HOME/proofs/pss-proof/kimina-lean-server/.env}"
+LEANMAN_SHARED="${LEANMAN_SHARED:-$HOME/lean-shared}"
 case "$LEANMAN_SNAP_MAX" in ""|*[!0-9]*) LEANMAN_SNAP_MAX=4 ;; esac
 case "$LEANMAN_SNAP_TIMEOUT" in ""|*[!0-9]*) LEANMAN_SNAP_TIMEOUT=120 ;; esac
 
@@ -1123,14 +1129,18 @@ cmd_build() {
   ensure_state "$root"
   memo=$(printf '%s' "$memo" | tr '\t\n' '  ')
 
-  local id rc=0; id=$(new_id)
+  local id rc=0 blog; id=$(new_id)
+  blog="$LEANMAN_HOME/run/build-$id.log"
   note "build started — leanman-id: $id  (in $root)"
   note "stop it with  ->  leanman kill $id"
+  # The output is also kept in $blog, only to tell a write refused by the
+  # read-only store apart from an ordinary failed build.
   ( cd "$root" && setsid env \
       LEANMAN_ID="$id" LEANMAN_KIND=build LEANMAN_DIR="$root" \
       LEANMAN_TARGET="lake build ${bargs[*]+${bargs[*]}}" LEANMAN_MEMO="$memo" \
       timeout --kill-after=10s "$LEANMAN_BUILD_TIMEOUT" \
-      flock -x "$(lock_file "$root")" lake build ${bargs[@]+"${bargs[@]}"} ) || rc=$?
+      flock -x "$(lock_file "$root")" lake build ${bargs[@]+"${bargs[@]}"} ) 2>&1 | tee "$blog"
+  rc=${PIPESTATUS[0]}
   reap_id "$id"
   [ "$rc" -eq 124 ] && note "leanman-id $id TIMED OUT after ${LEANMAN_BUILD_TIMEOUT}s"
   if [ "$rc" -eq 0 ]; then
@@ -1155,7 +1165,391 @@ cmd_build() {
       note "Until then, check with --backend lean."
     fi
   fi
+  if [ "$rc" -ne 0 ] && grep -qi 'permission denied' "$blog" 2>/dev/null \
+     && has_shared_links "$root"; then
+    note "the build was refused a write: this project links read-only packages from"
+    note "$LEANMAN_SHARED, and the build wanted to change one (another revision, or"
+    note "outputs the store lacks). Do NOT chmod the store. Take an own copy of the"
+    note "package named in the error:  leanman unshare -C $root <package>"
+  fi
+  rm -f "$blog"
   return "$rc"
+}
+
+# ---------------------------------------------------------------------------
+# subcommand: share / unshare / clean  (the read-only package store)
+# ---------------------------------------------------------------------------
+# Every Mathlib project used to carry its own 7–11 GB copy of Mathlib and its
+# dependencies. The store keeps ONE read-only copy per toolchain and revision
+# and every project that pins the same revision links to it:
+#
+#   $LEANMAN_SHARED/<toolchain>/<package>-<rev12>/     (chmod -R a-w)
+#   <project>/.lake/packages/<package>  ->  that directory
+#
+# Read-only is the protection, not a convention. Run in ANY project, a bare
+# `lake clean`, `rm -rf .lake/packages/mathlib/`, `lake update` or
+# `lake exe cache get` fails with "permission denied" instead of deleting or
+# rewriting what the other projects build against (verified on lake 4.30: the
+# store keeps every file and the next `lake build` still succeeds). A normal
+# `lake build` writes nothing there: Lake keeps the elaborated lakefile of a
+# dependency under the ROOT project's .lake/config.
+
+# leanprover/lean4:v4.30.0 -> leanprover-lean4-v4.30.0
+toolchain_tag() {
+  local t; t=$(head -n1 "$1/lean-toolchain" 2>/dev/null | tr -d '[:space:]')
+  [ -n "$t" ] || return 1
+  printf '%s\n' "$t" | sed 's/[^A-Za-z0-9._-]/-/g'
+}
+
+# name<TAB>type<TAB>rev for every package of a manifest. Exit 4 when the
+# manifest moved packagesDir away from .lake/packages.
+manifest_rows() {
+  python3 -I -c '
+import json, sys
+try:
+    m = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(1)
+if m.get("packagesDir", ".lake/packages") != ".lake/packages":
+    sys.exit(4)
+for p in m.get("packages", []):
+    print("%s\t%s\t%s" % (p.get("name", ""), p.get("type", ""), p.get("rev") or ""))
+' "$1"
+}
+
+# Names a package's own manifest pins at another revision than the root does.
+# The build outputs of a package depend on its dependencies, so such a copy
+# must not be shared under a key that only names the package's revision.
+dep_mismatch() {
+  python3 -I -c '
+import json, sys
+try:
+    root = {p["name"]: p.get("rev") for p in json.load(open(sys.argv[1])).get("packages", [])}
+    sub = json.load(open(sys.argv[2])).get("packages", [])
+except Exception:
+    print("unreadable manifest"); sys.exit(0)
+print(",".join(p["name"] for p in sub
+               if p.get("name") in root and p.get("rev") and root[p["name"]] != p.get("rev")))
+' "$1" "$2"
+}
+
+# What `share` links when no package is named: Mathlib plus every package its
+# manifest pins. Those change only when Mathlib is bumped. A project's own
+# dependencies (developed alongside it) stay writable copies unless named.
+share_default_names() {  # $1 = root, $2 = manifest_rows of the root
+  local root="$1" rows="$2" mm n
+  printf '%s\n' "$rows" | awk -F'\t' '$1=="mathlib"{f=1} END{exit !f}' || return 0
+  echo mathlib
+  mm="$root/.lake/packages/mathlib/lake-manifest.json"
+  [ -f "$mm" ] || return 0
+  manifest_rows "$mm" | cut -f1 | while read -r n; do
+    [ -n "$n" ] && printf '%s\n' "$rows" | awk -F'\t' -v n="$n" '$1==n{f=1} END{exit !f}' && echo "$n"
+  done
+  return 0
+}
+
+# Compare (check) or complete (merge) the build outputs DST from SRC.
+# A file in both is a conflict when its Lake content hash (*.hash) differs —
+# the very value Lake's up-to-date check of the IMPORTING project reads — or,
+# for files without one, when the size differs. Traces, logs, module setup
+# files and linker response files (*.rsp) are skipped: they hold absolute paths
+# and build logs, so they differ between copies that are otherwise identical. Prints "conflict <path>" (first 20),
+# then "conflicts N" and "missing N". merge copies what DST lacks, mtimes kept.
+#
+# Why hashes and not sizes: Mathlib rebuilt locally and Mathlib from
+# `lake exe cache get` agree on every .olean but not on some .olean.private /
+# .ilean, and a project built against one is out of date against the other
+# (measured: its own modules that import Mathlib need rebuilding).
+tree_merge() {
+  python3 -I -c '
+import os, sys, shutil
+mode, src, dst = sys.argv[1:4]
+soft = (".trace", ".log.json", ".setup.json", ".rsp")
+def same_bytes(a, b):
+    try:
+        with open(a, "rb") as fa, open(b, "rb") as fb:
+            return fa.read() == fb.read()
+    except OSError:
+        return False
+conflicts, missing = [], []
+for dp, dns, fns in os.walk(src):
+    rel = os.path.relpath(dp, src)
+    for fn in fns + [d for d in dns if os.path.islink(os.path.join(dp, d))]:
+        r = os.path.normpath(os.path.join(rel, fn))
+        s, d = os.path.join(src, r), os.path.join(dst, r)
+        if not os.path.lexists(d):
+            missing.append(r)
+        elif fn.endswith(soft):
+            pass
+        elif fn.endswith(".hash"):
+            if not same_bytes(s, d):
+                conflicts.append(r)
+        elif os.lstat(s).st_size != os.lstat(d).st_size:
+            conflicts.append(r)
+for c in conflicts[:20]:
+    print("conflict " + c)
+print("conflicts %d" % len(conflicts))
+print("missing %d" % len(missing))
+if mode == "merge":
+    for r in missing:
+        s, d = os.path.join(src, r), os.path.join(dst, r)
+        os.makedirs(os.path.dirname(d), exist_ok=True)
+        if os.path.islink(s):
+            os.symlink(os.readlink(s), d)
+        else:
+            shutil.copy2(s, d)
+' "$@"
+}
+
+# True when some package of the project is a link into the store.
+has_shared_links() {
+  local e store; store=$(readlink -f "$LEANMAN_SHARED" 2>/dev/null) || return 1
+  for e in "$1"/.lake/packages/*; do
+    [ -L "$e" ] || continue
+    case "$(readlink -f "$e")" in "$store"/*) return 0 ;; esac
+  done
+  return 1
+}
+
+# A whole .lake/packages that is a symlink to another project's is the hazard
+# the store removes: shared AND writable. Give the project its own directory,
+# copying links as links and real packages as real copies.
+materialize_packages_dir() {
+  local root="$1" pk="$1/.lake/packages" tgt tmp e
+  [ -L "$pk" ] || return 0
+  tgt=$(readlink -f "$pk") && [ -d "$tgt" ] || { note "dangling symlink: $pk"; return 1; }
+  tmp="$root/.lake/.packages.leanman-new.$$"
+  rm -rf "$tmp"; mkdir "$tmp" || return 1
+  for e in "$tgt"/* "$tgt"/.[!.]*; do
+    [ -e "$e" ] || [ -L "$e" ] || continue
+    case "$(basename "$e")" in .*leanman-*) continue ;; esac
+    if [ -L "$e" ]; then cp -P "$e" "$tmp/" || return 1
+    else cp -a "$e" "$tmp/" || return 1; fi
+  done
+  rm "$pk" && mv "$tmp" "$pk" || return 1
+  note ".lake/packages was a symlink to $tgt (writable and shared with that"
+  note "project); it is now this project's own directory"
+}
+
+# Link one package of ROOT to the store. 0 = shared, 1 = skipped (reason noted).
+share_one() {
+  local root="$1" name="$2" rev="$3" force="$4" tag entry pdir head mism out nconf nmiss mrc old
+  tag=$(toolchain_tag "$root") || { note "$name: no lean-toolchain"; return 1; }
+  entry="$LEANMAN_SHARED/$tag/$name-${rev:0:12}"
+  pdir="$root/.lake/packages/$name"
+  if [ -L "$pdir" ]; then
+    case "$(readlink "$pdir")" in "$entry"|"$entry".[0-9]*)
+      printf '  %-18s already shared   -> %s\n' "$name" "$(readlink "$pdir")"; return 0 ;;
+    esac
+    note "$name: is a symlink to $(readlink "$pdir"), not to the store entry — left alone"
+    return 1
+  fi
+  if [ ! -e "$pdir" ]; then
+    if [ -d "$entry" ]; then
+      mkdir -p "$root/.lake/packages" && ln -s "$entry" "$pdir" || return 1
+      printf '  %-18s linked (no own copy existed) -> %s\n' "$name" "$entry"; return 0
+    fi
+    note "$name: not downloaded and not in the store — skipped"; return 1
+  fi
+  head=$(git -C "$pdir" rev-parse HEAD 2>/dev/null || true)
+  if [ "$head" != "$rev" ]; then
+    note "$name: checkout is at ${head:-?}, the manifest pins $rev — skipped"; return 1
+  fi
+  if [ -n "$(git -C "$pdir" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+    note "$name: has local modifications — skipped"; return 1
+  fi
+  if [ -f "$pdir/lake-manifest.json" ]; then
+    mism=$(dep_mismatch "$root/lake-manifest.json" "$pdir/lake-manifest.json")
+    if [ -n "$mism" ]; then
+      note "$name: pins other revisions of $mism than this project does — skipped"; return 1
+    fi
+  fi
+  mkdir -p "$LEANMAN_SHARED/$tag" || return 1
+
+  if [ ! -e "$entry" ]; then           # first project at this revision: move it in
+    share_promote "$pdir" "$entry" || return 1
+    printf '  %-18s moved to store   -> %s\n' "$name" "$entry"; return 0
+  fi
+
+  # Link to the first stored copy (the entry, or a variant entry.2, entry.3, …)
+  # whose build outputs agree with this one, so the project stays exactly as
+  # up to date as it was. A copy that agrees with none becomes a new variant.
+  local cand chosen="" k
+  for cand in "$entry" "$entry".[0-9]*; do
+    [ -d "$cand" ] || continue
+    out=$(tree_merge check "$pdir/.lake/build" "$cand/.lake/build") \
+      || { note "$name: could not compare with $cand — skipped"; return 1; }
+    nconf=$(printf '%s\n' "$out" | awk '$1=="conflicts"{print $2}')
+    if [ "${nconf:-1}" -eq 0 ]; then chosen="$cand"; break; fi
+  done
+  if [ -z "$chosen" ] && [ "$force" = 1 ]; then
+    chosen="$entry"
+    out=$(tree_merge check "$pdir/.lake/build" "$entry/.lake/build") || return 1
+    note "$name: --force: linking $entry although its build differs; this project's"
+    note "  own modules that import $name may have to be rebuilt"
+  fi
+  if [ -z "$chosen" ]; then
+    k=2; while [ -e "$entry.$k" ]; do k=$((k + 1)); done
+    share_promote "$pdir" "$entry.$k" || return 1
+    printf '  %-18s moved to store as variant %s (built differently from the stored copies) -> %s\n' \
+      "$name" "$k" "$entry.$k"
+    return 0
+  fi
+  nmiss=$(printf '%s\n' "$out" | awk '$1=="missing"{print $2}')
+  if [ "${nmiss:-0}" -gt 0 ]; then     # outputs this copy has and the store lacks
+    mrc=0
+    chmod -R u+w "$chosen" && tree_merge merge "$pdir/.lake/build" "$chosen/.lake/build" >/dev/null || mrc=1
+    chmod -R a-w "$chosen"
+    [ "$mrc" -eq 0 ] || { note "$name: could not add $nmiss files to the store — skipped"; return 1; }
+  fi
+  old="$root/.lake/packages/.$name.leanman-old.$$"
+  mv "$pdir" "$old" || return 1
+  if ! ln -s "$chosen" "$pdir"; then mv "$old" "$pdir"; note "$name: could not link — restored"; return 1; fi
+  rm -rf "$old"
+  printf '  %-18s linked, own copy removed (+%s files to the store) -> %s\n' "$name" "${nmiss:-0}" "$chosen"
+}
+
+# Move a package copy into the store at DEST, lock it, and link it back.
+share_promote() {  # $1 = package dir in the project, $2 = store destination
+  mv "$1" "$2" || { note "could not move $1 into the store"; return 1; }
+  chmod -R a-w "$2"
+  if ! ln -s "$2" "$1"; then
+    chmod -R u+w "$2"; mv "$2" "$1"; note "could not link $1 — restored"; return 1
+  fi
+}
+
+cmd_share() {
+  local cproj="" force=0 rows rc=0
+  local -a names=()
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      -C|--project) [ "$#" -ge 2 ] || die "$1 needs a directory"; cproj="$2"; shift 2 ;;
+      --project=*) cproj="${1#--project=}"; shift ;;
+      --force) force=1; shift ;;
+      -*) die "share: unknown option $1" ;;
+      *) names+=("$1"); shift ;;
+    esac
+  done
+  local root; root=$(resolve_project "$cproj" "") || no_project
+  [ -f "$root/lake-manifest.json" ] || die "share: $root has no lake-manifest.json yet"
+  toolchain_tag "$root" >/dev/null || die "share: $root has no lean-toolchain"
+  rows=$(manifest_rows "$root/lake-manifest.json") || rc=$?
+  [ "$rc" -ne 4 ] || die "share: the manifest moves packagesDir away from .lake/packages"
+  [ "$rc" -eq 0 ] || die "share: cannot read $root/lake-manifest.json"
+  mkdir -p "$LEANMAN_SHARED" || die "share: cannot create $LEANMAN_SHARED"
+  ensure_state "$root"
+  (
+    flock -n -x 9 || die "share: $(short_dir "$root") is busy — a leanman job holds its lock (leanman ps)"
+    flock -x 8
+    materialize_packages_dir "$root" || die "share: could not give $root its own .lake/packages"
+    local auto=0
+    if [ "${#names[@]}" -eq 0 ]; then
+      printf '%s\n' "$rows" | awk -F'\t' '$1=="mathlib"{f=1} END{exit !f}' \
+        || die "share: no mathlib in the manifest — name the packages to share"
+      # mathlib first: in a project that has downloaded nothing yet, its
+      # manifest (which names the rest) is readable only once it is linked
+      auto=1; names=(mathlib)
+    fi
+    local n line typ rev skipped=0 i=0
+    while [ "$i" -lt "${#names[@]}" ]; do
+      n="${names[$i]}"; i=$((i + 1))
+      line=$(printf '%s\n' "$rows" | awk -F'\t' -v n="$n" '$1==n')
+      [ -n "$line" ] || { note "$n: not in this project's manifest — skipped"; skipped=1; continue; }
+      typ=$(printf '%s\n' "$line" | cut -f2); rev=$(printf '%s\n' "$line" | cut -f3)
+      if [ "$typ" != git ] || [ -z "$rev" ]; then
+        note "$n: not a git dependency — skipped"; skipped=1; continue
+      fi
+      share_one "$root" "$n" "$rev" "$force" || skipped=1
+      if [ "$auto" = 1 ] && [ "$n" = mathlib ]; then
+        local rest; rest=$(share_default_names "$root" "$rows" | grep -vx mathlib)
+        [ -z "$rest" ] || mapfile -t -O "${#names[@]}" names < <(printf '%s\n' "$rest")
+      fi
+    done
+    exit "$skipped"
+  ) 9>"$(lock_file "$root")" 8>"$LEANMAN_SHARED/.lock"
+}
+
+cmd_unshare() {
+  local cproj=""
+  local -a names=()
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      -C|--project) [ "$#" -ge 2 ] || die "$1 needs a directory"; cproj="$2"; shift 2 ;;
+      --project=*) cproj="${1#--project=}"; shift ;;
+      -*) die "unshare: unknown option $1" ;;
+      *) names+=("$1"); shift ;;
+    esac
+  done
+  local root; root=$(resolve_project "$cproj" "") || no_project
+  ensure_state "$root"
+  (
+    flock -n -x 9 || die "unshare: $(short_dir "$root") is busy — a leanman job holds its lock (leanman ps)"
+    materialize_packages_dir "$root" || die "unshare: could not give $root its own .lake/packages"
+    local pk="$root/.lake/packages" e n src tmp failed=0
+    if [ "${#names[@]}" -eq 0 ]; then
+      for e in "$pk"/*; do [ -L "$e" ] && names+=("$(basename "$e")"); done
+      [ "${#names[@]}" -gt 0 ] || { note "nothing is shared in $(short_dir "$root")"; exit 0; }
+    fi
+    for n in "${names[@]}"; do
+      e="$pk/$n"
+      [ -L "$e" ] || { note "$n: not a shared link — nothing to do"; continue; }
+      src=$(readlink -f "$e"); tmp="$pk/.$n.leanman-new.$$"
+      note "$n: copying $(du -sh "$src" 2>/dev/null | cut -f1) from $src ..."
+      if cp -a "$src" "$tmp" && chmod -R u+w "$tmp" && rm "$e" && mv "$tmp" "$e"; then
+        printf '  %-18s own writable copy (was -> %s)\n' "$n" "$src"
+      else
+        chmod -R u+w "$tmp" 2>/dev/null; rm -rf "$tmp"
+        [ -e "$e" ] || ln -s "$src" "$e"
+        note "$n: could not take a copy — left linked"; failed=1
+      fi
+    done
+    exit "$failed"
+  ) 9>"$(lock_file "$root")"
+}
+
+# Delete build outputs of THIS project (default) or of named own-copy packages.
+# Never a shared package, never Mathlib: a bare `lake clean` empties the build
+# directory of EVERY package in the workspace, Mathlib included, which is what
+# this command exists to replace.
+cmd_clean() {
+  local cproj="" n e
+  local -a names=()
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      -C|--project) [ "$#" -ge 2 ] || die "$1 needs a directory"; cproj="$2"; shift 2 ;;
+      --project=*) cproj="${1#--project=}"; shift ;;
+      -*) die "clean: unknown option $1" ;;
+      *) names+=("$1"); shift ;;
+    esac
+  done
+  local root; root=$(resolve_project "$cproj" "") || no_project
+  for n in ${names[@]+"${names[@]}"}; do
+    [ "$n" != mathlib ] || die "clean: cleaning mathlib is forbidden. Its outputs are downloaded
+        (lake exe cache get), never rebuilt here; a rebuild takes hours. If they really
+        are broken: leanman unshare mathlib, then lake exe cache get."
+    e="$root/.lake/packages/$n"
+    [ ! -L "$e" ] || die "clean: $n is shared read-only ($(readlink "$e")) and is never cleaned.
+        Every project linking it builds against it. If it really is broken:
+        leanman unshare $n first."
+    [ -d "$e" ] || die "clean: no package '$n' in $root/.lake/packages"
+  done
+  ensure_state "$root"
+  (
+    flock -n -x 9 || die "clean: $(short_dir "$root") is busy — a leanman job holds its lock (leanman ps)"
+    local d
+    if [ "${#names[@]}" -eq 0 ]; then
+      d="$root/.lake/build"
+      [ ! -L "$d" ] || die "clean: $d is a symlink — refusing"
+      if [ -d "$d" ]; then rm -rf -- "$d" || die "clean: could not remove $d"; printf 'removed %s\n' "$d"
+      else printf 'nothing to clean: %s does not exist\n' "$d"; fi
+    else
+      for n in "${names[@]}"; do
+        d="$root/.lake/packages/$n/.lake/build"
+        if [ -d "$d" ]; then rm -rf -- "$d" || die "clean: could not remove $d"; printf 'removed %s\n' "$d"
+        else printf 'nothing to clean: %s does not exist\n' "$d"; fi
+      done
+    fi
+  ) 9>"$(lock_file "$root")"
 }
 
 # ---------------------------------------------------------------------------
@@ -1274,6 +1668,29 @@ cmd_doctor() {
   fi
   printf '  backend (auto) %s\n' "$backend"
 
+  local pk="$root/.lake/packages" e store nsh=0 nown=0 own=""
+  store=$(readlink -f "$LEANMAN_SHARED" 2>/dev/null || printf '%s' "$LEANMAN_SHARED")
+  if [ -L "$pk" ]; then
+    printf '  packages       .lake/packages is a SYMLINK to %s: shared AND writable\n' "$(readlink "$pk")"
+    printf '                 -> leanman share -C %s   gives it its own directory\n' "$root"
+  elif [ -d "$pk" ]; then
+    for e in "$pk"/*; do
+      [ -e "$e" ] || [ -L "$e" ] || continue
+      if [ -L "$e" ] && case "$(readlink -f "$e")" in "$store"/*) true ;; *) false ;; esac; then
+        nsh=$((nsh + 1))
+      else
+        nown=$((nown + 1)); own="$own $(basename "$e")"
+      fi
+    done
+    printf '  packages       %s read-only from %s, %s own copies%s\n' \
+      "$nsh" "$LEANMAN_SHARED" "$nown" "${own:+ (${own# })}"
+    case " $own " in *" mathlib "*)
+      printf '                 mathlib is an own copy -> leanman share -C %s   links it to the store\n' "$root" ;;
+    esac
+  else
+    printf '  packages       none downloaded\n'
+  fi
+
   local cur=""
   [ -r "$(default_file)" ] && cur=$(cat "$(default_file)" 2>/dev/null || true)
   if [ -z "$cur" ]; then
@@ -1287,7 +1704,7 @@ cmd_doctor() {
 }
 
 usage_short() {
-  echo "leanman (setup | check FILE.lean | build | ps | kill [--all] | doctor | (help|-h) | (version|-v))"
+  echo "leanman (setup | check FILE.lean | build | ps | kill [--all] | doctor | share | unshare | clean | (help|-h) | (version|-v))"
 }
 
 # Print the leading comment block (line 2 up to the first non-comment line),
@@ -1369,6 +1786,52 @@ usage_subcommand() {
         '  -C, --project PROJECT  Select the Lean project' \
         '  help, -h, --help       Show this help'
       ;;
+    share)
+      printf '%s\n' \
+        'Usage: leanman share [-C PROJECT] [--force] [PACKAGE...]' \
+        '' \
+        'Replace own copies of packages with links to the read-only store' \
+        '$LEANMAN_SHARED/<toolchain>/<package>-<rev12> (default ~/lean-shared).' \
+        'Without PACKAGE: mathlib and every package its manifest pins.' \
+        'The first project at a revision moves its copy into the store; later' \
+        'ones link to a stored copy whose Lake hashes agree with theirs, add' \
+        'outputs it lacks, and delete their own copy. A copy built differently' \
+        '(e.g. Mathlib rebuilt locally vs. from lake exe cache get) is stored as' \
+        'a variant <package>-<rev12>.2, so no project goes out of date.' \
+        'A copy is skipped when it is not at the manifest revision, has local' \
+        'modifications, or pins other dependency revisions than the project.' \
+        '' \
+        'Options:' \
+        '  -C, --project PROJECT  Select the Lean project' \
+        '      --force            Link the first stored copy even when its build' \
+        '                         differs (own modules may need a rebuild)' \
+        '  help, -h, --help       Show this help' \
+        '' \
+        'Exit: 0 all shared, 1 some package skipped (see messages), 3 refused.'
+      ;;
+    unshare)
+      printf '%s\n' \
+        'Usage: leanman unshare [-C PROJECT] [PACKAGE...]' \
+        '' \
+        'Replace links to the store with own, writable copies (every shared' \
+        'package when none is named). Needed before lake update or a toolchain' \
+        'bump in this project; run leanman share again afterwards.' \
+        '' \
+        '  -C, --project PROJECT  Select the Lean project' \
+        '  help, -h, --help       Show this help'
+      ;;
+    clean)
+      printf '%s\n' \
+        'Usage: leanman clean [-C PROJECT] [PACKAGE...]' \
+        '' \
+        'Delete the build outputs of THIS project (.lake/build), or of named' \
+        'packages that are own copies. Refuses mathlib and every shared package.' \
+        'Use it instead of `lake clean`, which empties the build directory of' \
+        'every package in the workspace, mathlib included.' \
+        '' \
+        '  -C, --project PROJECT  Select the Lean project' \
+        '  help, -h, --help       Show this help'
+      ;;
     version|-v|--version)
       printf '%s\n' \
         'Usage: leanman version' \
@@ -1407,6 +1870,9 @@ case "$sub" in
   ps)     cmd_ps "$@" ;;
   kill)   cmd_kill "$@" ;;
   doctor) cmd_doctor "$@" ;;
+  share)   cmd_share "$@" ;;
+  unshare) cmd_unshare "$@" ;;
+  clean)   cmd_clean "$@" ;;
   # internal: the actual checker, re-entered under setsid/timeout/flock so the
   # whole tree carries LEANMAN_* and is killable by leanman-id.
   __run-kimina) run_kimina "$@" ;;
@@ -1414,5 +1880,5 @@ case "$sub" in
   -v|--version|version) echo "leanman $LEANMAN_VERSION" ;;
   -h|--help|help) usage_long ;;
   "") usage_short ;;
-  *) die "unknown subcommand '$sub' (use: setup | check | build | ps | kill | doctor)" ;;
+  *) die "unknown subcommand '$sub' (use: setup | check | build | ps | kill | doctor | share | unshare | clean)" ;;
 esac
