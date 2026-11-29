@@ -1,6 +1,6 @@
 ---
 name: leanman
-description: Check Lean 4 proof files safely from many agents at once, kill runaway checks by handle, and keep the read-only Mathlib store that projects share. ALWAYS use this instead of bare `lake build`, bare `lean file.lean`, raw curl to kimina-lean-server, `pkill -f lean`, and instead of bare `lake clean` (use `leanman clean`) or `lake update` / `lake exe cache get` in a project whose packages are shared (`leanman unshare` first). Triggers whenever you would verify a Lean file, when several agents check proofs concurrently, when a check hangs and must be killed, when a worker runs inside the codex sandbox where kimina-lean-server is unreachable, when you would clean, update or bump Mathlib / the toolchain of a project, when a build fails with "permission denied" under ~/lean-shared, when a new Mathlib project is set up, or when a git worktree of a Mathlib project is created (run `leanman share` in it before the first build). Each job gets a short leanman-id (a leanman handle, not a PID); kill it by leanman-id from anywhere.
+description: Check Lean 4 proof files safely from many agents at once, kill runaway checks by handle, and keep the read-only Mathlib store that projects share. ALWAYS use this instead of bare `lake build`, bare `lean file.lean`, raw curl to kimina-lean-server, `pkill -f lean`, and instead of bare `lake clean` (use `leanman clean`) or `lake update` / `lake exe cache get` in a project whose packages are shared (`leanman unshare` first). Triggers whenever you would verify a Lean file, when several agents check proofs concurrently, when a check hangs and must be killed, when a worker runs inside the codex sandbox where kimina-lean-server is unreachable, when you would clean, update or bump Mathlib / the toolchain of a project, when a build fails with "permission denied" under ~/lean-shared, when a new Mathlib project is set up, when a git worktree of a Mathlib project is created (run `leanman share` in it before the first build), when builds or checks run out of memory or swap, or when a heavy non-Lean command (a project's own checker or search) should share the memory budget (`leanman exec`). Each job gets a short leanman-id (a leanman handle, not a PID); kill it by leanman-id from anywhere.
 ---
 
 [English](README.md) | [Japanese](README-ja.md)
@@ -44,11 +44,19 @@ NOT a system PID.
   `--backend incr|kimina|lean` to override the automatic choice. `-m` labels the job
   in `leanman ps` — pass it when several agents run at once.
 
-- **Build (manager only)**: `leanman build [-m MEMO] [lake-build-args...]` —
-  wraps `lake build` under an exclusive lock.
+- **Build (manager only)**: `leanman build [-m MEMO] [-j N] [lake-build-args...]` —
+  wraps `lake build` under an exclusive lock, in one of the machine's build
+  slots, inside the memory budget, with at most N lean processes at once
+  (default 4). See *Memory* below.
+
+- **Exec**: `leanman exec [-m MEMO] [--memory MB] [--timeout D] -- CMD...` — runs
+  any heavy command (a project's own checker, a search script) as a leanman
+  job: inside the memory budget, listed by `ps`, stopped by `kill`.
 
 - **List**: `leanman ps` — every running job, globally, with leanman-id, kind,
-  directory, memo, elapsed time, and target file.
+  memory (RssAnon + VmSwap), state (`run`, `wait-slot`, `wait-mem`),
+  directory, memo, elapsed time and target, after a line about the machine's
+  free memory, swap and memory pressure.
 
 - **Kill**: `leanman kill <leanman-id>` from ANY directory. Also
   `leanman kill --all`, or `leanman kill` with no argument to kill the jobs
@@ -56,8 +64,9 @@ NOT a system PID.
 
 - **Diagnose**: `leanman doctor` — which backend would be used and why, whether
   this shell is sandboxed, whether the `LEAN_PATH` cache is fresh, whether
-  this toolchain supports snapshots (and how many are cached), and which
-  packages are shared read-only from the store.
+  this toolchain supports snapshots (and how many are cached), which
+  packages are shared read-only from the store, and the memory budget and
+  build limits in force.
 
 - **Clean (manager only)**: `leanman clean [-C PROJECT]` — deletes THIS
   project's `.lake/build` and nothing else. `leanman clean PKG` cleans an
@@ -80,13 +89,16 @@ NOT a system PID.
 2    error    Lean reported an error
 3    infra    usage error, no project, no backend, refused default takeover
 124  timeout  killed by LEANMAN_TIMEOUT — a runaway proof
+137  killed   stopped for memory: LEANMAN_MEMORY, or the shared budget
+              (`leanman: killed ...` names which; --json "reason": "memory")
 143  killed   stopped by `leanman kill` (SIGTERM; 137 if it needed SIGKILL,
               130 on Ctrl-C) — reported as `killed`, not as a failed proof
 ```
 
-Only 0 is green. Everything else means the file is not proved, but 124/143
+Only 0 is green. Everything else means the file is not proved, but 124/137/143
 additionally mean *nothing was decided* — the check never finished, so do not
-report it as an error in the proof either.
+report it as an error in the proof either. After a 137 for memory, run fewer
+things at once (`leanman ps`), not a different proof.
 
 This matters more than it looks. `lean` prints **nothing** on success, and a
 tool call whose command was cut short also returns empty output. "No output"
@@ -94,9 +106,11 @@ therefore does not mean green, and an agent that reports success from silence
 is reporting a proof it never verified. `leanman check` collapses that to one
 number: only exit 0 is green.
 
-A check stopped by the memory limit (`LEANMAN_MEMORY`, default 8192 MB) also
-exits 2, with `leanman: killed — lean used more than N MB` as its last line.
-Like 124, that run decided nothing about the proof.
+A check stopped for memory exits 137 (leanman 1.0.3 and earlier exited 2), with
+`leanman: killed — ...` as its last line: either it held more than
+`LEANMAN_MEMORY` (default 8192 MB) of private memory, or all leanman jobs
+together reached the budget and the kernel stopped this lean. Like 124, that
+run decided nothing about the proof.
 
 `--json` prints one object: `id`, `verdict`, `exit`, `backend`, `file`,
 `seconds`, `millis`, and `raw` (the text a bare `lean FILE` would print). The
@@ -187,6 +201,9 @@ makes every project on the machine look identical.
 - **Never** POST to kimina-lean-server by hand. `leanman check` picks it only
   when it is reachable AND serves this exact project; a hand-rolled curl can
   silently verify against a different project's environment.
+- **Never** run a heavy command next to leanman jobs outside leanman. Run it
+  as `leanman exec -- CMD`, so it counts against the same memory budget, or
+  the budget cannot protect the machine from it.
 - Workers do **not** edit library files that other agents import. They write
   their own proof files. When a library really must change, the manager stops
   the fan-out, runs `leanman build`, restarts kimina if one serves the project,
@@ -534,12 +551,67 @@ is waiting on lake's lock while something else holds it. Run `leanman ps`
 before killing anything: SIGTERM-ing the waiter only adds contenders, and the
 same work under `leanman build`'s exclusive lock finishes in seconds.
 
-Memory is the practical ceiling, and it is mild. Each `lean` process shows
-~3.3 GB RSS, but that is the mmap'd Mathlib olean set counted once per process;
-the marginal cost is **~330 MB per concurrent check**, linear. On a 28-core /
-31 GB box, CPU binds long before memory. The `LEANMAN_MEMORY` watchdog compares
-against that RSS figure, mmap'd oleans included, which is why its default is
-as high as 8192 MB.
+For checks, memory is a mild ceiling. Each `lean` process shows ~3.3 GB RSS,
+but that is the mmap'd Mathlib olean set counted once per process; the
+marginal cost is **~330 MB per concurrent check**, linear. That is why the
+`LEANMAN_MEMORY` watchdog measures private memory (RssAnon + VmSwap) and not
+RSS. Builds are a different matter — see *Memory*.
+
+## Memory: budget, build slots, -j
+
+On 2026-11-29 three `leanman build`s in three worktrees of one repository ran
+at once and stopped the WSL VM: 26 lean processes held 27.5 GB of RAM and
+6.7 GB of swap on a 31 GB machine. Each worktree is its own project with its
+own lock; Lake 4.30 has no `-j` and starts a lean for every ready module (one
+build alone held ~21 GB, modules with `native_decide` peaking at 1.5–5.9 GB);
+nothing watched a build's memory; and once swap filled, everything ran 10–20
+times slower until the VM died two hours later. leanman now limits four
+things:
+
+| limit | what it bounds | default | when it is reached |
+|---|---|---|---|
+| `-j N` / `LEANMAN_BUILD_JOBS` | lean processes inside one build | 4 | the other ready modules wait inside Lake and start as others finish |
+| `LEANMAN_BUILD_SLOTS` | builds and setups at once on the machine | 2 | the next build waits (`wait-slot` in `ps`), then starts by itself |
+| `LEANMAN_BUILD_RESERVE` | free memory a build needs to start | 4096 MB | the build waits (`wait-mem`), then starts by itself |
+| `LEANMAN_TOTAL_MEMORY` | all leanman jobs together, swap off | 70% of RAM | the kernel stops one lean of the jobs; that job exits 137 |
+
+Waiting jobs are ordinary jobs: `leanman ps` shows why they wait, and
+`leanman kill` stops them.
+
+**What a 137 from a build means.** A process of the build was stopped for
+memory; the message names the limit. The library is not wrong, and modules
+that finished are kept, so the rerun only does the rest. Rerun with a lower
+`-j`, or once `leanman ps` shows fewer jobs. Choose `-j` from the module
+peaks: with modules of up to 6 GB, `-j 2` keeps one build near 12 GB.
+
+**How the budget works.** Every direct check, build, setup and exec runs in its
+own cgroup scope, `leanman-<id>.scope`, inside `leanman.slice`, created with
+`systemd-run --user` (~7 ms per job, measured). The slice has `MemoryMax` =
+`LEANMAN_TOTAL_MEMORY` and `MemorySwapMax=0`. So leanman jobs can never drive
+the machine into swap, and when they reach the budget the kernel stops one
+of THEIR processes; the desktop, the agents and the VM keep running. Verified
+on WSL2: a 1 GB allocation in a 300 MB scope was stopped in 0.7 s. The page
+cache of the oleans counts against the slice too, but it is reclaimed before
+anything is stopped. `LEANMAN_BUILD_MEMORY` adds a cap per build, `--memory`
+one per exec.
+
+**Where there is no cgroup** — the codex sandbox denies `socket()`, so the user
+systemd cannot be reached — jobs run without a scope, and the job runner
+applies `LEANMAN_TOTAL_MEMORY` and `LEANMAN_BUILD_MEMORY` itself: every 2 s it
+sums the private memory of all leanman jobs and stops the largest build /
+setup / exec. A build says so when it starts ("no cgroup budget here").
+
+**Memory pressure.** In both cases, when `/proc/pressure/memory` "full" (every
+task stalled on memory) stays at or above `LEANMAN_PSI_KILL` % (default 40)
+for 6 s, the largest leanman build / setup / exec is stopped, and only that
+one: then 30 s pass before the next such stop. This also covers memory that
+non-leanman processes take. On 2026-11-29 the pressure stood at 86–96% for
+about two hours before the VM stopped.
+
+**The settings are machine-wide.** `LEANMAN_TOTAL_MEMORY` sets the slice's
+limit when a job starts, so every agent should run with the same value (or
+leave it at the default). `LEANMAN_TOTAL_MEMORY=0` turns budget and cgroup
+off.
 
 ## Mechanism
 
@@ -562,10 +634,19 @@ as high as 8192 MB.
   `lean FILE`. Exit 1 is decided by a message of kind `hasSorry`; the match on
   the warning's wording remains only as a second check, and as the only one on
   toolchains before 4.8, which have no `--json`.
-- **Watchdog.** The runner polls lean's resident set size and its run time
-  every 10–250 ms and returns the moment lean exits, so the limits add no
-  delay to a check. Lean's own `-M` is consulted only inside the kernel and
-  does not stop an elaborator that is eating memory.
+- **Watchdog.** The check runner polls lean's private memory (RssAnon +
+  VmSwap — not VmRSS, which counts every mmap'd olean again per process and
+  drops what went to swap) and its run time every 10–250 ms, and returns the
+  moment lean exits, so the limits add no delay to a check. Lean's own `-M`
+  is consulted only inside the kernel and does not stop an elaborator that is
+  eating memory.
+- **Job runner.** Builds, setups and execs run under `leanman __run-job`
+  inside the job: it takes the build slot (an flock in `LEANMAN_HOME/slots`,
+  held until the last process of the build is gone), waits for the reserve,
+  starts Lake with `LEAN_NUM_THREADS=N` — Lake 4.30 has no `-j`, but runs at
+  most that many lean at once (measured: 12 ready modules, 12 at once without
+  it, 4 with N=4) — and afterwards reads the scope's `memory.events` to tell a
+  stop for memory from an ordinary failure.
 - **State in `/tmp`.** `LEANMAN_HOME` defaults to `/tmp/leanman-<uid>` because
   the codex sandbox can write `/tmp` but not `~/.cache`. Everything there is
   regenerable; losing it costs one `leanman setup`.
@@ -598,7 +679,14 @@ LEANMAN_PROJECT         project root, overrides the recorded default
 LEANMAN_KIMINA_URL      force this endpoint, skipping the project match
 LEANMAN_KIMINA_ENV      kimina .env to read  (default ~/proofs/pss-proof/kimina-lean-server/.env)
 LEANMAN_MEMO            default memo for -m
-LEANMAN_MEMORY          max resident memory of a direct check, MB (default 8192; 0 = off)
+LEANMAN_MEMORY          max private memory (RssAnon + VmSwap) of a direct check, MB (default 8192; 0 = off)
+LEANMAN_TOTAL_MEMORY    MB for all leanman jobs together, swap off (default 70% of RAM; 0 = off)
+LEANMAN_BUILD_JOBS      lean processes per build, as -j (default 4; 0 = Lake's own)
+LEANMAN_BUILD_SLOTS     builds / setups at once on the machine (default 2; 0 = no limit)
+LEANMAN_BUILD_RESERVE   MB available before a build starts (default 4096; 0 = do not wait)
+LEANMAN_BUILD_MEMORY    MB cap of one build (default 0 = only the total)
+LEANMAN_PSI_KILL        memory pressure %, held 6 s, that stops the largest build / exec (default 40; 0 = off)
+LEANMAN_SLICE           cgroup slice of the budget (default leanman.slice; the tests use their own)
 LEANMAN_SNAP_MAX        snapshots kept per project (default 4)
 LEANMAN_SNAP_TIMEOUT    secs allowed for creating one snapshot (default 120)
 LEANMAN_SHARED          the read-only package store (default ~/lean-shared)
@@ -626,8 +714,12 @@ upstream and supplies what does not:
 ## Requirements
 
 Linux `/proc`, bash, coreutils, `setsid`, `timeout`, `flock`, `md5sum`,
-`python3`, and `lake`/`lean` on PATH. Nothing project-specific is hardcoded;
-the project is found by walking up to a `lakefile.lean` / `lakefile.toml`.
+`python3`, and `lake`/`lean` on PATH. For the memory budget: cgroup v2 and a
+user systemd (`systemd-run --user`) with the memory controller delegated;
+without them the job watchdog stands in. Nothing project-specific is
+hardcoded; the project is found by walking up to a `lakefile.lean` /
+`lakefile.toml`.
 
 `tests/run.sh` builds a throwaway project for every installed toolchain and
-runs the regression tests against it (about half a minute per toolchain).
+runs the regression tests against it (about half a minute per toolchain,
+plus about a minute for the memory tests, which use a slice of their own).

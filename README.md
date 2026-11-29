@@ -12,7 +12,7 @@ looks the way it does.
 
 ## The problem
 
-Several agents proving Lean lemmas at the same time hit five distinct walls.
+Several agents proving Lean lemmas at the same time hit six distinct walls.
 
 1. **`lake build` is not concurrent.** It writes into `.lake`; two of them
    racing corrupt each other. But *checking* a file writes nothing, so the two
@@ -32,6 +32,12 @@ Several agents proving Lean lemmas at the same time hit five distinct walls.
    space, but then a bare `lake clean` in any project — which empties the
    build directory of every package in the workspace — or a `lake update`
    destroys what all the others build against.
+6. **Builds in several worktrees can take the whole machine down.** Each
+   worktree is its own project with its own lock, Lake 4.30 has no `-j` and
+   starts a lean for every ready module, and modules with `native_decide` can
+   peak at several GB each. On 2026-11-29 three builds at once held 27.5 GB of
+   RAM and 6.7 GB of swap on a 31 GB WSL machine; everything slowed 10–20
+   times for two hours, then the VM stopped.
 
 ## What leanman does
 
@@ -51,6 +57,16 @@ Several agents proving Lean lemmas at the same time hit five distinct walls.
   (`LEANMAN_MEMORY`); either limit stops the computation itself.
 - `check` takes a shared lock, `build`/`setup` an exclusive one, so N checks
   run at full speed and none can see half-written oleans.
+- Every direct check, build, setup and `leanman exec` runs in its own cgroup
+  scope inside one slice capped at `LEANMAN_TOTAL_MEMORY` (70% of RAM) with
+  swap off: when leanman's jobs reach it, the kernel stops one of their
+  processes instead of the machine. A build also takes one of
+  `LEANMAN_BUILD_SLOTS` (2) machine-wide slots, waits until
+  `LEANMAN_BUILD_RESERVE` (4 GB) is free, and runs at most `-j` (4) lean
+  processes, via `LEAN_NUM_THREADS` because Lake 4.30 has no `-j`. Where no
+  cgroup can be made (the codex sandbox) a watchdog applies the same limits,
+  and sustained memory pressure stops the largest build. A job stopped for
+  memory exits 137 and says which limit it hit.
 - Every job carries a **leanman-id**; `leanman ps` lists them and
   `leanman kill <id>` kills exactly one, from any directory.
 - `leanman share` moves Mathlib and the packages it pins into a **read-only
@@ -95,6 +111,17 @@ import below a comment is rejected as misplaced; and it replaces every
 project that never built all of Mathlib. Both turn a green file into an error
 (measured against a running server). leanman recognises both shapes, checks
 such a file with `lean` instead, and refuses it under `--backend kimina`.
+
+**Why the memory limits sit outside Lake.** Lake 4.30 offers no way to limit
+its jobs, and a lock per project does not cover several worktrees. So the
+number of lean processes is set from outside (`LEAN_NUM_THREADS` caps Lake's
+own task pool: measured with 12 ready modules, 12 at once without it, 4 with
+it set to 4), the number of builds by machine-wide slots, and the memory by a
+cgroup, which the kernel enforces even when every user-space process is
+stalled. Counting processes or builds alone is not enough — one build reached
+~21 GB on its own — and memory measured as RSS is not either: it counts the
+mmap'd oleans once per process and drops whatever went to swap. leanman
+measures RssAnon + VmSwap.
 
 **Why snapshots carry a manifest.** `lean --incr-load` starts a check from a
 state saved by `lean --incr-header-save`, and that state points into the oleans
@@ -167,7 +194,10 @@ and its CLI needs loopback TCP, which a socket-less sandbox does not have.
 toolchain and runs the regression tests against it, in a private
 `LEANMAN_HOME`: verdicts, text and JSON output, timeout, memory limit, kill,
 and for the incr backend creation, reuse, concurrency, eviction, stale and
-damaged snapshots. The kimina client is driven against a small stub server,
+damaged snapshots, and for the memory limits `-j`, build slots, the reserve,
+the cgroup budget, the watchdog without a cgroup, the pressure stop and
+`exec` (in a cgroup slice of the test run's own). The kimina client is driven
+against a small stub server,
 and a worker is simulated with bubblewrap (read-only project tree, no
 network). About half a minute per toolchain. A local git repository standing
 in for Mathlib exercises the store: share, variants, linking before any

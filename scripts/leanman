@@ -35,7 +35,8 @@
 # Subcommands:
 #   leanman setup [-C DIR] [--no-build]     # manager, serial: lake build + cache LEAN_PATH + find kimina
 #   leanman check [-m MEMO] [--backend B] [--json] FILE.lean
-#   leanman build [-m MEMO] [lake-build-args...]
+#   leanman build [-m MEMO] [-j N] [lake-build-args...]
+#   leanman exec  [-m MEMO] [--memory MB] -- CMD...  # any command as a job, inside the budget
 #   leanman ps                              # every running leanman job
 #   leanman kill <leanman-id> | --all | (no arg = jobs started from cwd)
 #   leanman doctor [-C DIR]                 # what backend would be used, and why
@@ -52,6 +53,15 @@
 #   2   error   : Lean reported an error
 #   3   infra   : usage error / no backend / bad project
 #   124 timeout : killed by LEANMAN_TIMEOUT (a runaway proof)
+#   137 killed  : stopped for memory (LEANMAN_MEMORY or the budget) — like
+#                 143 from `leanman kill`, it decided nothing about the proof
+#
+# Memory (after 2026-11-29, when three builds in three worktrees stopped the
+# WSL VM): every direct check, build, setup and exec runs in its own cgroup
+# scope inside one slice capped at LEANMAN_TOTAL_MEMORY with swap off, so the
+# kernel stops a leanman process instead of the machine. Builds also take one
+# of LEANMAN_BUILD_SLOTS machine-wide slots, wait for LEANMAN_BUILD_RESERVE MB
+# to be free, and run at most -j lean processes (LEAN_NUM_THREADS for Lake).
 #
 # Env overrides:
 #   LEANMAN_HOME        state dir           (default: /tmp/leanman-<uid>)
@@ -61,9 +71,21 @@
 #   LEANMAN_KIMINA_URL  force this endpoint (skips project matching)
 #   LEANMAN_KIMINA_ENV  kimina .env to read (default: ~/proofs/pss-proof/kimina-lean-server/.env)
 #   LEANMAN_MEMO        default memo for -m
-#   LEANMAN_MEMORY      max resident memory of one lean check in MB; a watchdog
-#                       kills the check above it (default: 8192; 0 = no limit).
-#                       Does not apply to lake build.
+#   LEANMAN_MEMORY      max private memory (RssAnon + VmSwap) of one lean check
+#                       in MB; a watchdog kills the check above it, exit 137
+#                       (default: 8192; 0 = no limit)
+#   LEANMAN_TOTAL_MEMORY  MB for all leanman jobs together (default: 70% of RAM;
+#                       0 = no budget). Machine-wide: the last job to start sets it
+#   LEANMAN_BUILD_JOBS  lean processes per build, as -j (default: 4; 0 = Lake's own)
+#   LEANMAN_BUILD_SLOTS builds and setups running at once on the machine
+#                       (default: 2; 0 = no limit)
+#   LEANMAN_BUILD_RESERVE  MB that must be available before a build starts
+#                       (default: 4096; 0 = do not wait)
+#   LEANMAN_BUILD_MEMORY  MB cap of one build (default: 0 = only the total)
+#   LEANMAN_PSI_KILL    memory pressure in % that, held for 6 s, stops the largest
+#                       build / exec (default: 40; 0 = off)
+#   LEANMAN_SLICE       cgroup slice of the budget (default: leanman.slice; tests
+#                       use their own). LEANMAN_PSI_FILE: pressure file to read
 #   LEANMAN_SNAP_MAX    snapshots kept per project by the incr backend, least
 #                       recently used dropped first (default: 4)
 #   LEANMAN_SNAP_TIMEOUT  secs allowed for creating one snapshot; not charged
@@ -80,7 +102,7 @@
 
 set -u
 
-LEANMAN_VERSION="1.0.3"
+LEANMAN_VERSION="1.0.4"
 
 LEANMAN_HOME="${LEANMAN_HOME:-/tmp/leanman-$(id -u)}"
 LEANMAN_TIMEOUT="${LEANMAN_TIMEOUT:-300}"
@@ -94,6 +116,20 @@ LEANMAN_SHARED="${LEANMAN_SHARED:-$HOME/lean-shared}"
 LEANMAN_AUTO_SHARE="${LEANMAN_AUTO_SHARE:-1}"
 case "$LEANMAN_SNAP_MAX" in ""|*[!0-9]*) LEANMAN_SNAP_MAX=4 ;; esac
 case "$LEANMAN_SNAP_TIMEOUT" in ""|*[!0-9]*) LEANMAN_SNAP_TIMEOUT=120 ;; esac
+LEANMAN_BUILD_JOBS="${LEANMAN_BUILD_JOBS:-4}"
+LEANMAN_BUILD_SLOTS="${LEANMAN_BUILD_SLOTS:-2}"
+LEANMAN_BUILD_RESERVE="${LEANMAN_BUILD_RESERVE:-4096}"
+LEANMAN_BUILD_MEMORY="${LEANMAN_BUILD_MEMORY:-0}"
+LEANMAN_TOTAL_MEMORY="${LEANMAN_TOTAL_MEMORY:-}"
+LEANMAN_PSI_KILL="${LEANMAN_PSI_KILL:-40}"
+LEANMAN_PSI_FILE="${LEANMAN_PSI_FILE:-/proc/pressure/memory}"
+LEANMAN_SLICE="${LEANMAN_SLICE:-leanman.slice}"
+case "$LEANMAN_BUILD_JOBS" in ""|*[!0-9]*) LEANMAN_BUILD_JOBS=4 ;; esac
+case "$LEANMAN_BUILD_SLOTS" in ""|*[!0-9]*) LEANMAN_BUILD_SLOTS=2 ;; esac
+case "$LEANMAN_BUILD_RESERVE" in ""|*[!0-9]*) LEANMAN_BUILD_RESERVE=4096 ;; esac
+case "$LEANMAN_BUILD_MEMORY" in ""|*[!0-9]*) LEANMAN_BUILD_MEMORY=0 ;; esac
+case "$LEANMAN_PSI_KILL" in ""|*[!0-9]*) LEANMAN_PSI_KILL=40 ;; esac
+case "$LEANMAN_SLICE" in *[!A-Za-z0-9_.-]*|"") LEANMAN_SLICE=leanman.slice ;; *.slice) ;; *) LEANMAN_SLICE=leanman.slice ;; esac
 
 die() { printf 'leanman: %s\n' "$*" >&2; exit 3; }
 note() { printf 'leanman: %s\n' "$*" >&2; }
@@ -248,6 +284,103 @@ hard_timeout() {
 snap_dir() { printf '%s/snap\n' "$(proj_dir "$1")"; }
 
 # ---------------------------------------------------------------------------
+# memory budget (2026-11-29: three builds in three worktrees took the WSL VM
+# down — each project had its own lock, Lake 4.30 has no -j, and nothing
+# watched a build's memory)
+# ---------------------------------------------------------------------------
+# Every direct check, build, setup and exec runs in its own cgroup scope
+#   user@<uid>.service/$LEANMAN_SLICE/leanman-<id>.scope
+# and the slice is capped at LEANMAN_TOTAL_MEMORY with swap off. When all
+# leanman jobs together reach that, the kernel stops a process INSIDE the
+# slice — the VM, the desktop and the agents themselves keep running, and no
+# leanman job can drive the machine into swap. Verified on this WSL: a 1 GB
+# allocation in a 300 MB scope was killed in 0.7 s, exit 137.
+#
+# Where no user systemd is reachable (the codex sandbox denies socket(), so
+# D-Bus is out of reach) jobs run without a scope, and the job runner's
+# watchdog applies the same limits from user space.
+
+# MB for all leanman jobs together. Empty: 70% of RAM. 0: no budget at all.
+total_budget_mb() {
+  case "$LEANMAN_TOTAL_MEMORY" in
+    ""|*[!0-9]*) awk '/^MemTotal:/ {printf "%d\n", $2 * 0.7 / 1024}' /proc/meminfo ;;
+    *) printf '%s\n' "$LEANMAN_TOTAL_MEMORY" ;;
+  esac
+}
+
+user_cgroup() { printf '/sys/fs/cgroup/user.slice/user-%s.slice/user@%s.service\n' "$(id -u)" "$(id -u)"; }
+
+# The slice's cgroup directory. A dash in a slice name is a level of the
+# hierarchy: a-b.slice lives at a.slice/a-b.slice.
+slice_dir() {
+  local name="${LEANMAN_SLICE%.slice}" acc="" part path
+  path=$(user_cgroup)
+  local IFS=-
+  for part in $name; do
+    acc="${acc:+$acc-}$part"; path="$path/$acc.slice"
+  done
+  printf '%s\n' "$path"
+}
+
+# Give the slice its limit, unless it already has exactly that. set-property
+# also works on a slice that is not active yet (it takes effect on start).
+# The setting is machine-wide: the last job to start decides.
+ensure_slice() {  # $1 = MB
+  local d; d=$(slice_dir)
+  [ "$(cat "$d/memory.max" 2>/dev/null)" = "$(( $1 * 1048576 ))" ] \
+    && [ "$(cat "$d/memory.swap.max" 2>/dev/null)" = 0 ] && return 0
+  systemctl --user set-property --runtime "$LEANMAN_SLICE" "MemoryMax=${1}M" MemorySwapMax=0 >/dev/null 2>&1
+}
+
+# Fill the array BUDGET with the prefix that starts a job in its own scope, or
+# leave it empty and put the reason into BUDGET_WHY. The probe costs ~7 ms
+# when it works and ~6 ms when it does not (measured), so it runs every time
+# instead of trusting a cache that a sandbox shares with the host via /tmp.
+budget_prefix() {  # $1 = leanman-id, $2 = MemoryMax of this job in MB (0 = none)
+  BUDGET=(); BUDGET_WHY=""
+  local total err
+  total=$(total_budget_mb)
+  if [ "$total" = 0 ]; then BUDGET_WHY="LEANMAN_TOTAL_MEMORY=0"; return 0; fi
+  command -v systemd-run >/dev/null 2>&1 || { BUDGET_WHY="systemd-run not found"; return 0; }
+  ensure_slice "$total"
+  if ! err=$(systemd-run --user --scope --quiet --collect --slice="$LEANMAN_SLICE" \
+               -p MemorySwapMax=0 true 2>&1); then
+    BUDGET_WHY="systemd-run --user failed: $(printf '%s' "${err:-no message}" | head -1)"
+    return 0
+  fi
+  BUDGET=(systemd-run --user --scope --quiet --collect --slice="$LEANMAN_SLICE"
+          --unit="leanman-$1" -p MemorySwapMax=0)
+  [ "${2:-0}" != 0 ] && BUDGET+=(-p "MemoryMax=${2}M")
+  return 0
+}
+
+# Private memory of a job (RssAnon + VmSwap of its processes), e.g. "3.2G".
+job_mem() {  # pids...
+  [ "$#" -gt 0 ] || { echo 0.0G; return 0; }
+  local p f=()
+  for p in "$@"; do f+=("/proc/$p/status"); done
+  awk '/^(RssAnon|VmSwap):/ {s += $2} END {printf "%.1fG\n", s / 1048576}' "${f[@]}" 2>/dev/null
+}
+
+# One line about the machine and the budget, for ps and doctor.
+machine_line() {
+  local psi cur max d
+  psi=$(sed -n 's/^full avg10=\([0-9.]*\).*/\1/p' "$LEANMAN_PSI_FILE" 2>/dev/null)
+  awk -v psi="${psi:-?}" '
+    /^MemTotal:/ {t = $2} /^MemAvailable:/ {a = $2} /^SwapTotal:/ {st = $2} /^SwapFree:/ {sf = $2}
+    END {printf "machine: %.1f of %.1f GB available, swap %.1f of %.1f GB used, memory pressure %s%%\n",
+                a / 1048576, t / 1048576, (st - sf) / 1048576, st / 1048576, psi}' /proc/meminfo
+  d=$(slice_dir)
+  cur=$(cat "$d/memory.current" 2>/dev/null); max=$(cat "$d/memory.max" 2>/dev/null)
+  case "$max" in
+    ""|max) printf 'leanman budget: %s MB (LEANMAN_TOTAL_MEMORY), cgroup %s not active yet\n' \
+              "$(total_budget_mb)" "$LEANMAN_SLICE" ;;
+    *) awk -v c="${cur:-0}" -v m="$max" -v s="$LEANMAN_SLICE" \
+         'BEGIN {printf "leanman budget: %.1f of %.1f GB in use (%s, page cache included)\n", c / 1073741824, m / 1073741824, s}' ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
 # kimina discovery
 # ---------------------------------------------------------------------------
 # Echo a usable /api/check URL, or nothing. A kimina instance serves exactly
@@ -356,6 +489,10 @@ reap_id() {
   done
 }
 
+# Milliseconds of a clock that NTP does not step (/proc/uptime, 10 ms steps),
+# for durations; the wall clock can jump while a check runs.
+now_ms() { local u _; read -r u _ < /proc/uptime; u=${u/./}; echo $((10#$u * 10)); }
+
 new_id() {
   if [ -r /dev/urandom ]; then
     od -An -N3 -tx1 /dev/urandom | tr -d ' \n'
@@ -369,6 +506,7 @@ new_id() {
 # ---------------------------------------------------------------------------
 run_kimina() {
   local file="$1" url="$2"
+  : > "$LEANMAN_HOME/run/${LEANMAN_ID:-none}.started" 2>/dev/null || true
   LEANMAN_FILE="$file" LEANMAN_URL="$url" LEANMAN_T="$LEANMAN_TIMEOUT" python3 -c '
 import json, os, re, sys, urllib.request
 path, url = os.environ["LEANMAN_FILE"], os.environ["LEANMAN_URL"]
@@ -416,10 +554,12 @@ sys.exit(0)'
 #            (size, mtime, inode) and is used only while all are unchanged.
 run_lean() {
   local file="$1" leanpath="$2" leanbin="$3" mode="${4:-lean}" caps="${5:-}" pd="${6:-}" stamp="${7:-}"
+  : > "$LEANMAN_HOME/run/${LEANMAN_ID:-none}.started" 2>/dev/null || true
   LEANMAN_R_FILE="$file" LEANMAN_R_LEANPATH="$leanpath" LEANMAN_R_LEANBIN="$leanbin" \
   LEANMAN_R_MODE="$mode" LEANMAN_R_CAPS="$caps" LEANMAN_R_PD="$pd" LEANMAN_R_STAMP="$stamp" \
   LEANMAN_R_HOME="$LEANMAN_HOME" LEANMAN_R_TIMEOUT="$LEANMAN_TIMEOUT" \
   LEANMAN_R_MEMORY="$LEANMAN_MEMORY" LEANMAN_R_SNAP_MAX="$LEANMAN_SNAP_MAX" \
+  LEANMAN_R_SLICE="$LEANMAN_SLICE" \
   LEANMAN_R_SNAP_TIMEOUT="$LEANMAN_SNAP_TIMEOUT" python3 - <<'LEANMAN_PY'
 import fcntl, hashlib, json, os, re, shutil, subprocess, sys, time
 
@@ -457,15 +597,53 @@ SNAP_TIMEOUT = seconds(E.get("LEANMAN_R_SNAP_TIMEOUT"), 120)
 
 
 # --- running lean under the watchdog ----------------------------------------
-def rss_kb(pid):
+def private_kb(pid):
+    """Memory only this process holds: anonymous pages in RAM plus in swap.
+
+    VmRSS is the wrong measure in both directions: it counts every mmap'd olean
+    again for each process (~3.3 GB with Mathlib) and nothing that went to
+    swap — and under memory pressure lean's pages do go to swap (1.5-1.7 GB
+    per process in the 2026-11-29 incident), so a watchdog on VmRSS sees the
+    number fall exactly when the machine is in trouble."""
+    total = 0
     try:
         with open("/proc/%d/status" % pid) as f:
             for line in f:
-                if line.startswith("VmRSS:"):
-                    return int(line.split()[1])
+                if line.startswith(("RssAnon:", "VmSwap:")):
+                    total += int(line.split()[1])
     except (OSError, ValueError, IndexError):
+        return 0
+    return total
+
+
+def own_scope():
+    """This job's cgroup directory when leanman started it in its own scope
+    (see budget_prefix), else None."""
+    want = "/%s/leanman-%s.scope" % (E.get("LEANMAN_R_SLICE", "leanman.slice"), JOB)
+    try:
+        with open("/proc/self/cgroup") as f:
+            for line in f:
+                if line.startswith("0::") and line.strip().endswith(want):
+                    return "/sys/fs/cgroup" + line[3:].strip()
+    except OSError:
+        pass
+    return None
+
+
+def oom_kills(cg):
+    """Processes of this cgroup that any OOM killer has stopped so far."""
+    try:
+        with open(os.path.join(cg, "memory.events")) as f:
+            for line in f:
+                key, val = line.split()
+                if key == "oom_kill":
+                    return int(val)
+    except (OSError, ValueError, TypeError):
         pass
     return 0
+
+
+SCOPE = own_scope()
 
 
 def run_proc(args, timeout, mem_kb, tag):
@@ -484,7 +662,7 @@ def run_proc(args, timeout, mem_kb, tag):
                 pass
             if timeout > 0 and time.monotonic() - t0 > timeout:
                 why = "timeout"
-            elif mem_kb > 0 and rss_kb(p.pid) > mem_kb:
+            elif mem_kb > 0 and private_kb(p.pid) > mem_kb:
                 why = "memory"
             if why:
                 p.terminate()
@@ -568,7 +746,10 @@ def check(snap):
         args.append("--json")
     if snap:
         args += ["--incr-load", snap]
+    before = oom_kills(SCOPE) if SCOPE else 0
     rc, out, err, why = run_proc(args + [FILE], TIMEOUT, MEM_KB, "check")
+    if why is None and SCOPE and oom_kills(SCOPE) > before:
+        why = "budget"     # the kernel stopped lean at the cgroup limit
     if "json" in CAPS:
         items = split_output(out)
     else:
@@ -816,9 +997,17 @@ def main():
     text = "".join(render(m) if isinstance(m, dict) else m + "\n" for m in items) + err
     if text and not text.endswith("\n"):
         text += "\n"
+    # A check stopped for memory decided nothing about the proof, so it exits
+    # 137 ("killed"), like a check stopped by `leanman kill`, and not 2.
     if why == "memory":
-        code = 2
-        text += "leanman: killed — lean used more than %s MB (LEANMAN_MEMORY)\n" % (MEM_KB // 1024)
+        code = 137
+        text += ("leanman: killed — lean held more than %s MB of private memory "
+                 "(LEANMAN_MEMORY)\n" % (MEM_KB // 1024))
+    elif why == "budget":
+        code = 137
+        text += ("leanman: killed by the memory budget — all leanman jobs together reached "
+                 "LEANMAN_TOTAL_MEMORY (%s), and the kernel stopped this lean\n"
+                 % E.get("LEANMAN_R_SLICE", "leanman.slice"))
     elif why == "timeout":
         code = 124
     else:
@@ -826,7 +1015,11 @@ def main():
         if code == 2 and not text.strip():
             text = "leanman: lean exited with status %d without reporting an error\n" % rc
 
-    for name, body in (("status", status), ("meta", json.dumps({"snapshot": status, "messages": msgs}))):
+    reason = {"memory": "memory", "budget": "memory", "timeout": "timeout"}.get(why)
+    meta = {"snapshot": status, "messages": msgs}
+    if reason:
+        meta["reason"] = reason
+    for name, body in (("status", status), ("reason", reason or ""), ("meta", json.dumps(meta))):
         try:
             with open(os.path.join(RUN, "%s.%s" % (JOB, name)), "w") as f:
                 f.write(body)
@@ -841,20 +1034,367 @@ main()
 LEANMAN_PY
 }
 
+# The runner of build, setup and exec jobs: `__run-job KIND JOBS CAP -- CMD...`
+# It runs inside the job (same leanman-id, same cgroup scope), so a job that
+# is waiting shows up in `leanman ps` and dies to `leanman kill` like any other.
+#
+#   slots    builds and setups first take one of LEANMAN_BUILD_SLOTS machine-
+#            wide slots (flock in LEANMAN_HOME; works inside the sandbox too).
+#            The per-project lock never covered several worktrees.
+#   reserve  then they wait until MemAvailable >= LEANMAN_BUILD_RESERVE and
+#            memory pressure is low.
+#   jobs     LEAN_NUM_THREADS=JOBS for Lake: Lake 4.30 has no -j, but runs at
+#            most that many lean processes at once (measured with 12 ready
+#            modules: 12 without it, 4 with LEAN_NUM_THREADS=4). The modules
+#            beyond it wait inside Lake and start as others finish.
+#   budget   with a scope, the kernel enforces CAP (the scope's MemoryMax) and
+#            LEANMAN_TOTAL_MEMORY (the slice); afterwards memory.events tells
+#            whether it stopped a process here. Without a scope, the watchdog
+#            below applies the same two limits to private memory.
+#   pressure in both cases: when memory pressure ("full", every task stalled)
+#            stays >= LEANMAN_PSI_KILL % for 6 s, the largest leanman build /
+#            setup / exec is stopped. Only the largest: every runner ranks the
+#            same jobs, and a 30 s pause follows each such stop.
+# Exits with the command's status, or 137 when it was stopped for memory.
+run_job() {
+  LEANMAN_R_HOME="$LEANMAN_HOME" LEANMAN_R_SLOTS="$LEANMAN_BUILD_SLOTS" \
+  LEANMAN_R_RESERVE="$LEANMAN_BUILD_RESERVE" LEANMAN_R_TOTAL="$(total_budget_mb)" \
+  LEANMAN_R_PSI_KILL="$LEANMAN_PSI_KILL" LEANMAN_R_PSI_FILE="$LEANMAN_PSI_FILE" \
+  LEANMAN_R_SLICE="$LEANMAN_SLICE" exec python3 /dev/fd/3 "$@" 3<<'LEANMAN_JOB_PY'
+import fcntl, os, signal, subprocess, sys, time
+
+E = os.environ
+KIND, JOBS, CAP = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+CMD = sys.argv[5:] if sys.argv[4:5] == ["--"] else sys.argv[4:]
+JOB = E.get("LEANMAN_ID") or "pid%d" % os.getpid()
+HOME = E["LEANMAN_R_HOME"]
+RUN = os.path.join(HOME, "run")
+BUILD = KIND in ("build", "setup")
+CAP_NAME = "LEANMAN_BUILD_MEMORY" if BUILD else "--memory"
+HEAVY = ("build", "setup", "exec")     # the kinds the watchdog may stop
+POLL = 2.0                             # seconds between two looks at memory
+HOT_SECONDS = 6                        # pressure must last this long
+COOLDOWN = 30                          # seconds of calm after a pressure stop
+
+
+def integer(name, default):
+    try:
+        return int(E.get(name, ""))
+    except ValueError:
+        return default
+
+
+SLOTS = integer("LEANMAN_R_SLOTS", 2) if BUILD else 0
+RESERVE_KB = integer("LEANMAN_R_RESERVE", 4096) * 1024 if BUILD else 0
+TOTAL_KB = integer("LEANMAN_R_TOTAL", 0) * 1024
+PSI_KILL = integer("LEANMAN_R_PSI_KILL", 40)
+PSI_FILE = E.get("LEANMAN_R_PSI_FILE", "/proc/pressure/memory")
+SLICE = E.get("LEANMAN_R_SLICE", "leanman.slice")
+
+
+def note(msg):
+    sys.stderr.write("leanman: %s\n" % msg)
+    sys.stderr.flush()
+
+
+def put(name, text):
+    try:
+        with open(os.path.join(RUN, "%s.%s" % (JOB, name)), "w") as f:
+            f.write(text)
+    except OSError:
+        pass
+
+
+def gb(kb):
+    return "%.1f GB" % (kb / 1048576)
+
+
+def meminfo():
+    out = {}
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                key, rest = line.split(":", 1)
+                out[key] = int(rest.split()[0])
+    except (OSError, ValueError, IndexError):
+        pass
+    return out
+
+
+def pressure():
+    """Share of the last 10 s in which every task waited for memory, in %."""
+    try:
+        with open(PSI_FILE) as f:
+            for line in f:
+                if line.startswith("full "):
+                    for part in line.split():
+                        if part.startswith("avg10="):
+                            return float(part[6:])
+    except (OSError, ValueError):
+        pass
+    return 0.0
+
+
+def private_kb(pid):
+    """Anonymous memory in RAM plus in swap. Not VmRSS, which counts every
+    mmap'd olean again per process and drops what went to swap."""
+    total = 0
+    try:
+        with open("/proc/%d/status" % pid) as f:
+            for line in f:
+                if line.startswith(("RssAnon:", "VmSwap:")):
+                    total += int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        return 0
+    return total
+
+
+def leanman_jobs():
+    """{leanman-id: [kind, [pid, ...]]} for every live leanman job process."""
+    jobs = {}
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open("/proc/%s/environ" % name, "rb") as f:
+                env = f.read().split(b"\0")
+        except OSError:
+            continue
+        jid = kind = None
+        for kv in env:
+            if kv.startswith(b"LEANMAN_ID="):
+                jid = kv[11:].decode("utf-8", "replace")
+            elif kv.startswith(b"LEANMAN_KIND="):
+                kind = kv[13:].decode("utf-8", "replace")
+        if jid:
+            jobs.setdefault(jid, [kind, []])[1].append(int(name))
+    return jobs
+
+
+def own_scope():
+    want = "/%s/leanman-%s.scope" % (SLICE, JOB)
+    try:
+        with open("/proc/self/cgroup") as f:
+            for line in f:
+                if line.startswith("0::") and line.strip().endswith(want):
+                    return "/sys/fs/cgroup" + line[3:].strip()
+    except OSError:
+        pass
+    return None
+
+
+def events(cg):
+    out = {}
+    try:
+        with open(os.path.join(cg, "memory.events")) as f:
+            for line in f:
+                key, val = line.split()
+                out[key] = int(val)
+    except (OSError, ValueError, TypeError):
+        pass
+    return out
+
+
+def take_slot():
+    """Hold one of the machine's build slots until this job ends. The lock
+    is passed on to the command, so it is released only when the last process
+    of the build is gone, even if this runner dies first."""
+    d = os.path.join(HOME, "slots")
+    os.makedirs(d, exist_ok=True)
+    said = None
+    while True:
+        for i in range(SLOTS):
+            fd = os.open(os.path.join(d, "build.%d" % i), os.O_CREAT | os.O_RDWR, 0o644)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except OSError:
+                os.close(fd)
+        why = "all %d build slots of this machine are taken (LEANMAN_BUILD_SLOTS)" % SLOTS
+        put("state", "wait-slot\t" + why)
+        if said is None or time.monotonic() - said > 300:
+            note("waiting: %s; leanman ps shows them" % why)
+            said = time.monotonic()
+        time.sleep(1)
+
+
+def wait_for_memory():
+    said = None
+    while True:
+        avail, psi = meminfo().get("MemAvailable", 0), pressure()
+        if avail >= RESERVE_KB and psi < 10:
+            return
+        if avail < RESERVE_KB:
+            why = "%s available, %s needed to start (LEANMAN_BUILD_RESERVE)" % (gb(avail), gb(RESERVE_KB))
+        else:
+            why = "memory pressure is %.0f%%" % psi
+        put("state", "wait-mem\t" + why)
+        if said is None or time.monotonic() - said > 300:
+            note("waiting: " + why)
+            said = time.monotonic()
+        time.sleep(2)
+
+
+def kill_tree(p):
+    me = os.getpid()
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for pid in leanman_jobs().get(JOB, [None, []])[1]:
+            if pid != me:
+                try:
+                    os.kill(pid, sig)
+                except OSError:
+                    pass
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+    p.wait()
+
+
+def calm():
+    try:
+        return time.time() - os.stat(os.path.join(HOME, "watchdog.last")).st_mtime >= COOLDOWN
+    except OSError:
+        return True
+
+
+def watch(p, cg):
+    """Wait for the command; stop it when it must give memory back. Returns
+    why it was stopped, or None."""
+    hot_since, last = None, 0.0
+    while True:
+        try:
+            p.wait(timeout=0.5)        # returns the moment the command ends
+            return None
+        except subprocess.TimeoutExpired:
+            pass
+        if time.monotonic() - last < POLL:
+            continue
+        last = time.monotonic()
+        jobs = leanman_jobs()
+        use = {j: sum(private_kb(x) for x in pids) for j, (_, pids) in jobs.items()}
+        mine = use.get(JOB, 0)
+        heavy = [j for j, (kind, _) in jobs.items() if kind in HEAVY]
+        top = max(heavy, key=lambda j: (use[j], j)) if heavy else None
+        if not cg and CAP and mine > CAP * 1024:
+            kill_tree(p)
+            return "this %s held %s of private memory, more than %d MB (%s)" % (KIND, gb(mine), CAP, CAP_NAME)
+        if not cg and TOTAL_KB and top == JOB and sum(use.values()) > TOTAL_KB:
+            kill_tree(p)
+            return ("all leanman jobs together held %s, more than %d MB (LEANMAN_TOTAL_MEMORY), and this "
+                    "%s was the largest (%s)" % (gb(sum(use.values())), TOTAL_KB // 1024, KIND, gb(mine)))
+        if PSI_KILL and pressure() >= PSI_KILL:
+            hot_since = hot_since or time.monotonic()
+        else:
+            hot_since = None
+        held = time.monotonic() - hot_since if hot_since else 0
+        if held >= HOT_SECONDS and top == JOB and calm():
+            try:
+                with open(os.path.join(HOME, "watchdog.last"), "w") as f:
+                    f.write("%s %d\n" % (JOB, time.time()))
+            except OSError:
+                pass
+            kill_tree(p)
+            return ("the machine was running out of memory (pressure >= %d%% for %.0f s, LEANMAN_PSI_KILL) "
+                    "and this %s was the largest leanman job (%s)" % (PSI_KILL, held, KIND, gb(mine)))
+
+
+def main():
+    os.makedirs(RUN, exist_ok=True)
+    put("started", "")
+    cg = own_scope()
+    before = events(cg) if cg else {}
+    slot = take_slot() if SLOTS > 0 else None
+    if RESERVE_KB > 0:
+        wait_for_memory()
+    put("state", "run\t")
+    env = {k: v for k, v in E.items() if not k.startswith("LEANMAN_R_")}
+    if JOBS > 0:
+        env["LEAN_NUM_THREADS"] = str(JOBS)
+    try:
+        p = subprocess.Popen(CMD, env=env, pass_fds=() if slot is None else (slot,))
+    except OSError as e:
+        note("could not start %s: %s" % (CMD[0] if CMD else "(nothing)", e))
+        sys.exit(127)
+    why = watch(p, cg)
+    rc = p.returncode
+    after = events(cg) if cg else {}
+    if why is None and after.get("oom_kill", 0) > before.get("oom_kill", 0):
+        if after.get("oom", 0) > before.get("oom", 0):
+            why = "the kernel stopped a process of this %s at its own limit of %d MB (%s)" % (KIND, CAP, CAP_NAME)
+        else:
+            why = ("the kernel stopped a process of this %s because all leanman jobs together reached "
+                   "%d MB (LEANMAN_TOTAL_MEMORY, %s)" % (KIND, TOTAL_KB // 1024, SLICE))
+    if why:
+        put("reason", "memory")
+        note("killed — " + why)
+        sys.exit(137)
+    sys.exit(rc if rc >= 0 else 128 - rc)
+
+
+main()
+LEANMAN_JOB_PY
+}
+
+# Run `lake build ARGS` in ROOT as a tracked job, under the machine's build
+# slots and the memory budget. Output goes to the terminal and to BUILD_LOG;
+# BUILD_ID is set. Returns the build's status (137: stopped for memory).
+run_build_job() {  # $1 = kind (build | setup), $2 = memo, $3 = root, $4 = jobs, $@ = lake build args
+  local kind="$1" memo="$2" root="$3" jobs="$4" id rc
+  shift 4
+  id=$(new_id)
+  BUILD_ID="$id"; BUILD_LOG="$LEANMAN_HOME/run/build-$id.log"
+  mkdir -p "$LEANMAN_HOME/run" 2>/dev/null || true
+  budget_prefix "$id" "$LEANMAN_BUILD_MEMORY"
+  note "$kind started — leanman-id: $id  (in $root, -j $jobs)"
+  note "stop it with  ->  leanman kill $id"
+  [ -n "$BUDGET_WHY" ] && note "no cgroup budget here ($BUDGET_WHY): the build watchdog applies the limits"
+  ( cd "$root" && setsid env \
+      LEANMAN_ID="$id" LEANMAN_KIND="$kind" LEANMAN_DIR="$root" \
+      LEANMAN_TARGET="lake build $*" LEANMAN_MEMO="$memo" \
+      ${BUDGET[@]+"${BUDGET[@]}"} \
+      "$0" __run-job "$kind" "$jobs" "$LEANMAN_BUILD_MEMORY" -- \
+      timeout --kill-after=10s "$LEANMAN_BUILD_TIMEOUT" \
+      flock -x "$(lock_file "$root")" lake build "$@" ) 2>&1 | tee "$BUILD_LOG"
+  rc=${PIPESTATUS[0]}
+  reap_id "$id"
+  if [ ! -e "$LEANMAN_HOME/run/$id.started" ]; then
+    note "the $kind job could not be started (exit $rc)"
+    rc=3
+  elif [ -s "$LEANMAN_HOME/run/$id.reason" ]; then
+    note "stopped for memory, not because the library is wrong. Modules that finished are kept;"
+    note "rerun with a lower -j (it was $jobs), or when fewer leanman jobs run (leanman ps)."
+  fi
+  [ "$rc" -eq 124 ] && note "leanman-id $id TIMED OUT after ${LEANMAN_BUILD_TIMEOUT}s (-j $jobs)"
+  rm -f "$LEANMAN_HOME/run/$id".* 2>/dev/null || true
+  return "$rc"
+}
+
+# `-j N` / `-jN` / `--jobs N` / `--jobs=N` -> echo N, or nothing when $1 is not one.
+jobs_opt_value() {
+  case "$1" in
+    -j[0-9]*) printf '%s\n' "${1#-j}" ;;
+    --jobs=*) printf '%s\n' "${1#--jobs=}" ;;
+  esac
+}
+
 # ---------------------------------------------------------------------------
 # subcommand: setup
 # ---------------------------------------------------------------------------
 cmd_setup() {
-  local root="" nobuild=0 nodefault=0 setdefault=0
+  local root="" nobuild=0 nodefault=0 setdefault=0 jobs="$LEANMAN_BUILD_JOBS"
   while [ "$#" -gt 0 ]; do
     case "$1" in
       -C|--project) [ "$#" -ge 2 ] || die "$1 needs a directory"; root="$2"; shift 2 ;;
+      -j|--jobs) [ "$#" -ge 2 ] || die "$1 needs a number"; jobs="$2"; shift 2 ;;
+      -j[0-9]*|--jobs=*) jobs=$(jobs_opt_value "$1"); shift ;;
       --no-build) nobuild=1; shift ;;
       --no-default) nodefault=1; shift ;;
       --set-default) setdefault=1; shift ;;
       *) die "setup: unknown option '$1'" ;;
     esac
   done
+  case "$jobs" in ""|*[!0-9]*) die "-j needs a number (0 = as many as Lake likes)" ;; esac
   root=$(resolve_project "$root" "") || no_project
   ensure_state "$root"
   local pd; pd=$(proj_dir "$root")
@@ -879,15 +1419,10 @@ cmd_setup() {
   if [ "$nobuild" -eq 0 ]; then
     command -v lake >/dev/null 2>&1 || die "lake not on PATH"
     note "building $root (exclusive lock) — this is the one serial step"
-    local id; id=$(new_id)
-    ( cd "$root" && setsid env \
-        LEANMAN_ID="$id" LEANMAN_KIND=setup LEANMAN_DIR="$root" \
-        LEANMAN_TARGET="lake build" LEANMAN_MEMO="setup" \
-        timeout --kill-after=10s "$LEANMAN_BUILD_TIMEOUT" \
-        flock -x "$(lock_file "$root")" lake build ) || {
-      local rc=$?; reap_id "$id"
-      die "lake build failed (rc=$rc) — fix the library before fanning out"
-    }
+    local rc=0
+    run_build_job setup setup "$root" "$jobs" || rc=$?
+    rm -f "$BUILD_LOG"
+    [ "$rc" -eq 0 ] || die "lake build failed (rc=$rc) — fix the library before fanning out"
   fi
 
   auto_share "$root"
@@ -1034,7 +1569,7 @@ cmd_check() {
   note "check started — leanman-id: $id  [$chosen]  $(basename "$file")"
   note "stop it with  ->  leanman kill $id"
 
-  t0=$(date +%s%3N)
+  t0=$(now_ms)
   trap 'echo >&2; note "interrupted -> killing leanman-id '"$id"'"; reap_id "'"$id"'"; exit 130' INT TERM
   if [ "$chosen" = kimina ]; then
     setsid env \
@@ -1049,9 +1584,14 @@ cmd_check() {
     # the one-off snapshot creation, included).
     local extra=0
     [ "$chosen" = incr ] && extra="$LEANMAN_SNAP_TIMEOUT"
+    # Its own scope inside the shared budget. No MemoryMax of its own: the
+    # cgroup would count the page cache of the mmap'd oleans too, and the
+    # runner's LEANMAN_MEMORY watchdog already bounds the private memory.
+    budget_prefix "$id" 0
     setsid env \
       LEANMAN_ID="$id" LEANMAN_KIND=check LEANMAN_DIR="$root" \
       LEANMAN_TARGET="$file" LEANMAN_MEMO="$memo" \
+      ${BUDGET[@]+"${BUDGET[@]}"} \
       timeout --kill-after=10s "$(hard_timeout "$extra")" \
       flock -s -w 900 "$(lock_file "$root")" \
       "$0" __run-lean "$file" "$lp" "$lb" "$chosen" "$caps" "$pd" "$(proj_stamp "$root")" > "$out" 2>&1 &
@@ -1059,8 +1599,19 @@ cmd_check() {
   wait $! || rc=$?
   trap - INT TERM
   reap_id "$id"
-  t1=$(date +%s%3N)
+  t1=$(now_ms)
   ms=$((t1 - t0))
+
+  # The runner leaves a marker as its first act. Without it nothing was
+  # checked — the lock wait ran out (flock exits 1, which would read as
+  # "sorry") or the scope could not be made — so this is infra, not a verdict.
+  if [ ! -e "$LEANMAN_HOME/run/$id.started" ]; then
+    case "$rc" in
+      124|130|137|143) ;;
+      *) note "the check never started (exit $rc): the project lock was not free within 900 s, or the job could not be launched"
+         rc=3 ;;
+    esac
+  fi
 
   local verdict
   case "$rc" in
@@ -1078,6 +1629,8 @@ cmd_check() {
   # messages as structured data. Absent for kimina and for a killed job.
   local meta="$LEANMAN_HOME/run/$id.meta" snap=""
   snap=$(cat "$LEANMAN_HOME/run/$id.status" 2>/dev/null || true)
+  local reason=""
+  reason=$(cat "$LEANMAN_HOME/run/$id.reason" 2>/dev/null || true)
 
   if [ "$json" -eq 1 ]; then
     LEANMAN_J_ID="$id" LEANMAN_J_V="$verdict" LEANMAN_J_RC="$rc" \
@@ -1104,7 +1657,7 @@ print(json.dumps(obj, ensure_ascii=False))'
   else
     cat "$out"
     printf 'leanman: %s  [%s]  %s.%ss  leanman-id %s  exit %s%s\n' \
-      "$verdict" "$chosen" "$((ms / 1000))" "$((ms % 1000 / 100))" "$id" "$rc" \
+      "$verdict${reason:+ ($reason)}" "$chosen" "$((ms / 1000))" "$((ms % 1000 / 100))" "$id" "$rc" \
       "$([ "$chosen" = incr ] && printf '  snapshot %s' "${snap:-none}")" >&2
     if [ "$rc" = 124 ]; then
       local limit="$LEANMAN_TIMEOUT"
@@ -1120,7 +1673,7 @@ print(json.dumps(obj, ensure_ascii=False))'
 # subcommand: build  (manager only — takes the exclusive lock)
 # ---------------------------------------------------------------------------
 cmd_build() {
-  local memo="${LEANMAN_MEMO:-}" cproj=""
+  local memo="${LEANMAN_MEMO:-}" cproj="" jobs="$LEANMAN_BUILD_JOBS"
   local -a bargs=()
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -1128,28 +1681,23 @@ cmd_build() {
       --memo=*)  memo="${1#--memo=}"; shift ;;
       -C|--project) [ "$#" -ge 2 ] || die "$1 needs a directory"; cproj="$2"; shift 2 ;;
       --project=*) cproj="${1#--project=}"; shift ;;
+      # lake build has no -j, so leanman can take it without shadowing anything
+      -j|--jobs) [ "$#" -ge 2 ] || die "$1 needs a number"; jobs="$2"; shift 2 ;;
+      -j[0-9]*|--jobs=*) jobs=$(jobs_opt_value "$1"); shift ;;
       *) bargs+=("$1"); shift ;;
     esac
   done
+  case "$jobs" in ""|*[!0-9]*) die "-j needs a number (0 = as many as Lake likes)" ;; esac
   command -v lake >/dev/null 2>&1 || die "lake not on PATH"
   local root; root=$(resolve_project "$cproj" "") || no_project
   ensure_state "$root"
   memo=$(printf '%s' "$memo" | tr '\t\n' '  ')
 
-  local id rc=0 blog; id=$(new_id)
-  blog="$LEANMAN_HOME/run/build-$id.log"
-  note "build started — leanman-id: $id  (in $root)"
-  note "stop it with  ->  leanman kill $id"
   # The output is also kept in $blog, only to tell a write refused by the
   # read-only store apart from an ordinary failed build.
-  ( cd "$root" && setsid env \
-      LEANMAN_ID="$id" LEANMAN_KIND=build LEANMAN_DIR="$root" \
-      LEANMAN_TARGET="lake build ${bargs[*]+${bargs[*]}}" LEANMAN_MEMO="$memo" \
-      timeout --kill-after=10s "$LEANMAN_BUILD_TIMEOUT" \
-      flock -x "$(lock_file "$root")" lake build ${bargs[@]+"${bargs[@]}"} ) 2>&1 | tee "$blog"
-  rc=${PIPESTATUS[0]}
-  reap_id "$id"
-  [ "$rc" -eq 124 ] && note "leanman-id $id TIMED OUT after ${LEANMAN_BUILD_TIMEOUT}s"
+  local rc=0 blog
+  run_build_job build "$memo" "$root" "$jobs" ${bargs[@]+"${bargs[@]}"} || rc=$?
+  blog="$BUILD_LOG"
   if [ "$rc" -eq 0 ]; then
     # A build can add packages, so re-derive LEAN_PATH rather than trusting the
     # cache. Recompute it here instead of merely deleting the stamp: leaving the
@@ -1600,12 +2148,61 @@ cmd_clean() {
 # ---------------------------------------------------------------------------
 # subcommand: ps / kill / doctor
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# subcommand: exec  (any command as a leanman job, inside the memory budget)
+# ---------------------------------------------------------------------------
+# For heavy work that is neither a check nor a build — a project's own checker
+# binary, a search script — so that it counts against LEANMAN_TOTAL_MEMORY,
+# shows in `leanman ps` and dies to `leanman kill` like the rest. On
+# 2026-11-29 such checks held 7.4 GB plus 4.5 GB of swap outside leanman.
+cmd_exec() {
+  local memo="${LEANMAN_MEMO:-}" dir="" cap=0 tmo=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      -m|--memo) [ "$#" -ge 2 ] || die "$1 needs a value"; memo="$2"; shift 2 ;;
+      --memo=*)  memo="${1#--memo=}"; shift ;;
+      -C|--dir) [ "$#" -ge 2 ] || die "$1 needs a directory"; dir="$2"; shift 2 ;;
+      --memory) [ "$#" -ge 2 ] || die "$1 needs a number of MB"; cap="$2"; shift 2 ;;
+      --memory=*) cap="${1#--memory=}"; shift ;;
+      --timeout) [ "$#" -ge 2 ] || die "$1 needs a duration"; tmo="$2"; shift 2 ;;
+      --timeout=*) tmo="${1#--timeout=}"; shift ;;
+      --) shift; break ;;
+      -*) die "exec: unknown option '$1' (put the command after --)" ;;
+      *) break ;;
+    esac
+  done
+  [ "$#" -gt 0 ] || die "usage: leanman exec [-m MEMO] [-C DIR] [--memory MB] [--timeout DURATION] -- COMMAND [ARGS...]"
+  case "$cap" in ""|*[!0-9]*) die "--memory needs a number of MB" ;; esac
+  dir=$(cd "${dir:-.}" 2>/dev/null && pwd) || die "no such directory: ${dir:-.}"
+  memo=$(printf '%s' "$memo" | tr '\t\n' '  ')
+  mkdir -p "$LEANMAN_HOME/run" 2>/dev/null || true
+
+  local id rc=0; id=$(new_id)
+  local -a tcmd=()
+  [ -n "$tmo" ] && tcmd=(timeout --kill-after=10s "$tmo")
+  budget_prefix "$id" "$cap"
+  note "exec started — leanman-id: $id  $1"
+  note "stop it with  ->  leanman kill $id"
+  ( cd "$dir" && setsid env \
+      LEANMAN_ID="$id" LEANMAN_KIND=exec LEANMAN_DIR="$dir" \
+      LEANMAN_TARGET="$*" LEANMAN_MEMO="$memo" \
+      ${BUDGET[@]+"${BUDGET[@]}"} \
+      "$0" __run-job exec 0 "$cap" -- ${tcmd[@]+"${tcmd[@]}"} "$@" ) || rc=$?
+  reap_id "$id"
+  if [ ! -e "$LEANMAN_HOME/run/$id.started" ]; then
+    note "the exec job could not be started (exit $rc)"; rc=3
+  fi
+  rm -f "$LEANMAN_HOME/run/$id".* 2>/dev/null || true
+  return "$rc"
+}
+
 cmd_ps() {
-  local data id n kind dir target memo pid et e
+  local data id n kind dir target memo pid et e pids st detail waits=""
+  machine_line >&2
   data=$(list_procs)
   if [ -z "$data" ]; then echo "(no leanman jobs running)" >&2; return 0; fi
-  printf '%-10s %-6s %-6s %-9s %-24s %-14s %s\n' \
-    "LEANMAN-ID" "KIND" "NPROC" "ELAPSED" "PROJECT" "MEMO" "TARGET"
+  printf '%-10s %-6s %-6s %-9s %-6s %-9s %-24s %-14s %s\n' \
+    "LEANMAN-ID" "KIND" "NPROC" "ELAPSED" "MEM" "STATE" "PROJECT" "MEMO" "TARGET"
   for id in $(printf '%s\n' "$data" | cut -f1 | sort -u); do
     n=$(printf      '%s\n' "$data" | awk -F'\t' -v i="$id" '$1==i' | wc -l | tr -d ' ')
     kind=$(printf   '%s\n' "$data" | awk -F'\t' -v i="$id" '$1==i{print $2; exit}')
@@ -1619,9 +2216,18 @@ cmd_ps() {
       [ -n "$e" ] && { [ "$et" = "?" ] && et=0; [ "$e" -gt "$et" ] && et=$e; }
     done
     [ "$et" != "?" ] && et="${et}s"
-    printf '%-10s %-6s %-6s %-9s %-24s %-14s %s\n' \
-      "$id" "${kind:--}" "$n" "$et" "$(short_dir "$dir")" "$memo" "$(basename "$target")"
+    pids=$(printf '%s\n' "$data" | awk -F'\t' -v i="$id" '$1==i{print $6}')
+    st=run; detail=""
+    if [ -r "$LEANMAN_HOME/run/$id.state" ]; then
+      st=$(cut -f1 "$LEANMAN_HOME/run/$id.state" 2>/dev/null); detail=$(cut -f2- "$LEANMAN_HOME/run/$id.state" 2>/dev/null)
+      [ -n "$st" ] || st=run
+    fi
+    [ -n "$detail" ] && [ "$st" != run ] && waits="$waits  $id: $detail"$'\n'
+    # shellcheck disable=SC2086  # one argument per pid
+    printf '%-10s %-6s %-6s %-9s %-6s %-9s %-24s %-14s %s\n' \
+      "$id" "${kind:--}" "$n" "$et" "$(job_mem $pids)" "$st" "$(short_dir "$dir")" "$memo" "$(basename "$target")"
   done
+  [ -z "$waits" ] || printf 'waiting:\n%s' "$waits"
 }
 
 cmd_kill() {
@@ -1713,6 +2319,28 @@ cmd_doctor() {
   fi
   printf '  backend (auto) %s\n' "$backend"
 
+  local total; total=$(total_budget_mb)
+  budget_prefix doctor 0
+  if [ "$total" = 0 ]; then
+    printf '  memory budget  off (LEANMAN_TOTAL_MEMORY=0): no cgroup, no total limit\n'
+  elif [ -n "$BUDGET_WHY" ]; then
+    printf '  memory budget  %s MB for all leanman jobs, kept by the job watchdog: no cgroup here (%s)\n' "$total" "$BUDGET_WHY"
+  else
+    printf '  memory budget  %s MB for all leanman jobs, no swap: cgroup %s (LEANMAN_TOTAL_MEMORY)\n' "$total" "$LEANMAN_SLICE"
+  fi
+  printf '  builds         -j %s (LEANMAN_BUILD_JOBS%s), %s at a time on this machine (LEANMAN_BUILD_SLOTS%s)\n' \
+    "$LEANMAN_BUILD_JOBS" "$([ "$LEANMAN_BUILD_JOBS" = 0 ] && echo ': 0 = as many as Lake likes')" \
+    "$LEANMAN_BUILD_SLOTS" "$([ "$LEANMAN_BUILD_SLOTS" = 0 ] && echo ': 0 = no limit')"
+  printf '                 start only with %s MB available (LEANMAN_BUILD_RESERVE); %s\n' "$LEANMAN_BUILD_RESERVE" \
+    "$([ "$LEANMAN_BUILD_MEMORY" = 0 ] && echo 'no cap of their own' || echo "each capped at $LEANMAN_BUILD_MEMORY MB (LEANMAN_BUILD_MEMORY)")"
+  printf '  checks         stopped above %s MB of private memory each (LEANMAN_MEMORY)\n' "$LEANMAN_MEMORY"
+  if [ "$LEANMAN_PSI_KILL" = 0 ]; then
+    printf '  pressure stop  off (LEANMAN_PSI_KILL=0)\n'
+  else
+    printf '  pressure stop  the largest build / exec when memory pressure stays >= %s%% for 6 s (LEANMAN_PSI_KILL)\n' "$LEANMAN_PSI_KILL"
+  fi
+  machine_line | sed -e 's/^machine: /  machine        /' -e 's/^leanman budget: /  budget now     /'
+
   local pk="$root/.lake/packages" e store nsh=0 nown=0 own=""
   store=$(readlink -f "$LEANMAN_SHARED" 2>/dev/null || printf '%s' "$LEANMAN_SHARED")
   if [ -L "$pk" ]; then
@@ -1749,7 +2377,7 @@ cmd_doctor() {
 }
 
 usage_short() {
-  echo "leanman (setup | check FILE.lean | build | ps | kill [--all] | doctor | share | unshare | clean | (help|-h) | (version|-v))"
+  echo "leanman (setup | check FILE.lean | build | exec -- CMD | ps | kill [--all] | doctor | share | unshare | clean | (help|-h) | (version|-v))"
 }
 
 # Print the leading comment block (line 2 up to the first non-comment line),
@@ -1762,7 +2390,7 @@ usage_subcommand() {
   case "$1" in
     setup)
       printf '%s\n' \
-        'Usage: leanman setup [-C PROJECT] [--no-build] [--no-default | --set-default]' \
+        'Usage: leanman setup [-C PROJECT] [-j N] [--no-build] [--no-default | --set-default]' \
         '' \
         'Build and prepare a Lean project, cache its Lean environment, and' \
         'record it as the default project for later checks. Then runs' \
@@ -1770,6 +2398,7 @@ usage_subcommand() {
         '' \
         'Options:' \
         '  -C, --project PROJECT  Select the Lean project' \
+        '  -j, --jobs N          At most N lean processes at once (default: LEANMAN_BUILD_JOBS=4; 0 = no limit)' \
         '      --no-build        Skip lake build' \
         '      --no-default      Do not change the recorded default project' \
         '      --set-default     Replace a different recorded default project' \
@@ -1789,27 +2418,49 @@ usage_subcommand() {
         '  help, -h, --help       Show this help' \
         '' \
         'Exit codes: 0 green, 1 sorry, 2 error, 3 infrastructure/usage,' \
-        '            124 timeout, 130/137/143 killed.'
+        '            124 timeout, 130/137/143 killed (137 also: stopped for memory).'
       ;;
     build)
       printf '%s\n' \
-        'Usage: leanman build [-m MEMO] [-C PROJECT] [LAKE-BUILD-ARGS...]' \
+        'Usage: leanman build [-m MEMO] [-C PROJECT] [-j N] [LAKE-BUILD-ARGS...]' \
         '' \
-        'Run lake build under an exclusive project lock. After a success it runs' \
-        'leanman share --auto (off with LEANMAN_AUTO_SHARE=0).' \
+        'Run lake build under an exclusive project lock, in one of the machine' \
+        'build slots (LEANMAN_BUILD_SLOTS) and inside the memory budget. After a' \
+        'success it runs leanman share --auto (off with LEANMAN_AUTO_SHARE=0).' \
         '' \
         'Options:' \
         '  -m, --memo MEMO       Label the job in leanman ps' \
         '  -C, --project PROJECT  Select the Lean project' \
+        '  -j, --jobs N           At most N lean processes at once' \
+        '                         (default: LEANMAN_BUILD_JOBS=4; 0 = no limit)' \
         '  help, -h, --help       Show this help' \
         '' \
-        'Other arguments are passed to lake build.'
+        'Other arguments are passed to lake build.' \
+        'Exit 137: stopped for memory; finished modules are kept, rerun with a lower -j.'
+      ;;
+    exec)
+      printf '%s\n' \
+        'Usage: leanman exec [-m MEMO] [-C DIR] [--memory MB] [--timeout DURATION] -- COMMAND [ARGS...]' \
+        '' \
+        'Run any command as a leanman job: inside the memory budget' \
+        '(LEANMAN_TOTAL_MEMORY), listed by leanman ps, stopped by leanman kill.' \
+        'For heavy work that is neither a check nor a build.' \
+        '' \
+        'Options:' \
+        '  -m, --memo MEMO        Label the job in leanman ps' \
+        '  -C, --dir DIR          Run in DIR (default: the current directory)' \
+        '      --memory MB        Stop the command above MB of memory' \
+        '      --timeout DURATION Stop it after DURATION (as for timeout(1)), exit 124' \
+        '  help, -h, --help       Show this help' \
+        '' \
+        "Exit: the command's own status; 137 when it was stopped for memory."
       ;;
     ps)
       printf '%s\n' \
         'Usage: leanman ps' \
         '' \
-        'List all running leanman jobs.' \
+        'List all running leanman jobs with their private memory (RssAnon + VmSwap)' \
+        'and state (run, wait-slot, wait-mem), after a line about the machine.' \
         '' \
         '  help, -h, --help  Show this help'
       ;;
@@ -1922,14 +2573,16 @@ case "$sub" in
   share)   cmd_share "$@" ;;
   unshare) cmd_unshare "$@" ;;
   clean)   cmd_clean "$@" ;;
+  exec)    cmd_exec "$@" ;;
   # internal: the actual checker, re-entered under setsid/timeout/flock so the
   # whole tree carries LEANMAN_* and is killable by leanman-id.
   __run-kimina) run_kimina "$@" ;;
   __run-lean)   run_lean "$@" ;;
+  __run-job)    run_job "$@" ;;
   -v|--version|version) echo "leanman $LEANMAN_VERSION" ;;
   -h|--help|help) usage_long ;;
   "") usage_short ;;
-  *) die "unknown subcommand '$sub' (use: setup | check | build | ps | kill | doctor | share | unshare | clean)" ;;
+  *) die "unknown subcommand '$sub' (use: setup | check | build | exec | ps | kill | doctor | share | unshare | clean)" ;;
 esac; exit "$?"
 # `exit` sits on the line of `esac` on purpose: bash parses that whole line
 # before running it, so a leanman that is running never reads past it, even

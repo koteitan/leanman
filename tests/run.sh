@@ -25,7 +25,12 @@ trap cleanup EXIT
 
 export LEANMAN_KIMINA_ENV=/nonexistent/kimina.env
 unset LEANMAN_PROJECT LEANMAN_BACKEND LEANMAN_KIMINA_URL LEANMAN_MEMO \
-      LEANMAN_TIMEOUT LEANMAN_MEMORY LEANMAN_SNAP_MAX LEANMAN_SNAP_TIMEOUT
+      LEANMAN_TIMEOUT LEANMAN_MEMORY LEANMAN_SNAP_MAX LEANMAN_SNAP_TIMEOUT \
+      LEANMAN_TOTAL_MEMORY LEANMAN_BUILD_JOBS LEANMAN_BUILD_SLOTS LEANMAN_BUILD_RESERVE \
+      LEANMAN_BUILD_MEMORY LEANMAN_PSI_KILL LEANMAN_PSI_FILE LEAN_NUM_THREADS
+# A slice of this run's own: no dash, so it is not nested in the real
+# leanman.slice, and nothing here changes the budget other jobs live in.
+export LEANMAN_SLICE="lmtest$$.slice"
 
 pass=0; fail=0
 ok()  { pass=$((pass + 1)); printf '  ok    %s\n' "$1"; }
@@ -50,7 +55,9 @@ expect_json() {
   local got; got=$(jget "$2")
   if [ "$got" = "$3" ]; then ok "$1"; else bad "$1" "$2 = '$got', wanted '$3'"; fi
 }
-now_ms() { date +%s%3N; }
+# Milliseconds of a clock that NTP does not step: /proc/uptime (10 ms steps).
+# `date` is the wall clock — it jumped back 2.5 s once right after a reboot.
+now_ms() { local u _; read -r u _ < /proc/uptime; u=${u/./}; echo $((10#$u * 10)); }
 has_cap() { case " $CAPS " in *" $1 "*) return 0 ;; esac; return 1; }
 
 write_fixture() {  # $1 = project dir, $2 = toolchain
@@ -148,14 +155,14 @@ test_toolchain() {
   [ $((t1 - t0)) -lt 12000 ] && ok "timeout returns promptly ($((t1 - t0)) ms)" \
     || bad "timeout returns promptly" "$((t1 - t0)) ms"
   run env LEANMAN_TIMEOUT=30 LEANMAN_MEMORY=700 "$LM" check --backend lean "$W/grow.lean"
-  if [ "$RC" = 2 ] && printf '%s' "$OUT" | grep -q 'LEANMAN_MEMORY'; then ok "memory limit kills the check -> 2"
-  else bad "memory limit kills the check -> 2" "exit $RC :: $(printf '%s' "$OUT" | tail -2 | tr '\n' ' ') $(tail_err)"; fi
+  if [ "$RC" = 137 ] && printf '%s' "$OUT" | grep -q 'LEANMAN_MEMORY'; then ok "memory limit kills the check -> 137"
+  else bad "memory limit kills the check -> 137" "exit $RC :: $(printf '%s' "$OUT" | tail -2 | tr '\n' ' ') $(tail_err)"; fi
   expect_rc "memory limit 0 disables the watchdog" 0 env LEANMAN_MEMORY=0 "$LM" check --backend lean "$W/ok.lean"
 
   LEANMAN_TIMEOUT=120 "$LM" check --backend lean -m "killme-$$" "$W/spin.lean" >/dev/null 2>&1 &
   bg=$!; id=""
   for _ in $(seq 1 100); do
-    id=$("$LM" ps 2>/dev/null | awk -v m="killme-$$" '$6 == m {print $1}')
+    id=$("$LM" ps 2>/dev/null | awk -v m="killme-$$" '$8 == m {print $1}')
     [ -n "$id" ] && break; sleep 0.1
   done
   if [ -n "$id" ]; then
@@ -283,8 +290,8 @@ test_incr() {
 
   expect_rc "incr: runaway proof -> 124" 124 env LEANMAN_TIMEOUT=3 "$LM" check --backend incr "$W/spin.lean"
   run env LEANMAN_TIMEOUT=30 LEANMAN_MEMORY=700 "$LM" check --backend incr "$W/grow.lean"
-  [ "$RC" = 2 ] && printf '%s' "$OUT" | grep -q 'LEANMAN_MEMORY' && ok "incr: memory limit kills the check -> 2" \
-    || bad "incr: memory limit kills the check -> 2" "exit $RC"
+  [ "$RC" = 137 ] && printf '%s' "$OUT" | grep -q 'LEANMAN_MEMORY' && ok "incr: memory limit kills the check -> 137" \
+    || bad "incr: memory limit kills the check -> 137" "exit $RC"
 
   # a truncated snapshot file must be noticed, not loaded
   local s; s=$(find "$LEANMAN_HOME"/proj/*/snap -name s.snap | head -1)
@@ -410,8 +417,202 @@ else
 fi
 cleanup() {
   [ -n "$STUB_PID" ] && kill "$STUB_PID" 2>/dev/null
+  systemctl --user stop "$LEANMAN_SLICE" >/dev/null 2>&1
+  systemctl --user revert "$LEANMAN_SLICE" >/dev/null 2>&1
   # the share tests leave a read-only store behind
   [ -n "${KEEP:-}" ] && echo "kept: $TMP" || { chmod -R u+w "$TMP" 2>/dev/null; rm -rf "$TMP"; }
+}
+
+# ---- memory: budget, build slots, reserve, -j, watchdog, exec ---------------
+# The 2026-11-29 incident: three builds in three worktrees, Lake starting a lean
+# per ready module, nothing watching a build's memory, and the WSL VM stopped.
+# Every test here runs in the private slice $LEANMAN_SLICE, so the budget of
+# the real leanman.slice is never touched.
+write_sleepers() {  # $1 = project dir, $2 = toolchain, $3 = modules, $4 = ms each
+  mkdir -p "$1/Sl"
+  printf '%s\n' "$2" > "$1/lean-toolchain"
+  printf 'name = "sl"\ndefaultTargets = ["Sl"]\n\n[[lean_lib]]\nname = "Sl"\n' > "$1/lakefile.toml"
+  : > "$1/Sl.lean"
+  local i
+  for i in $(seq 1 "$3"); do
+    printf '#eval IO.sleep %s\ndef Sl.m%s : Nat := %s\n' "$4" "$i" "$i" > "$1/Sl/M$i.lean"
+    echo "import Sl.M$i" >> "$1/Sl.lean"
+  done
+}
+
+# 40 MB more every 200 ms, up to 2.4 GB if nothing stops it
+HOG_LEAN='def hog : Nat → Array (Array Nat) → IO Nat
+  | 0, acc => pure acc.size
+  | n+1, acc => do
+    IO.sleep 200
+    hog n (acc.push (Array.replicate 5000000 n))
+
+#eval hog 60 #[]'
+
+write_hog() {  # $1 = project dir, $2 = toolchain
+  mkdir -p "$1/Hog"
+  printf '%s\n' "$2" > "$1/lean-toolchain"
+  printf 'name = "hog"\ndefaultTargets = ["Hog"]\n\n[[lean_lib]]\nname = "Hog"\n' > "$1/lakefile.toml"
+  printf 'import Hog.Big\n' > "$1/Hog.lean"
+  printf '%s\n' "$HOG_LEAN" > "$1/Hog/Big.lean"
+}
+
+# Run a build in the background and report the most lean processes seen at once.
+max_parallel() {  # $1 = project, then leanman build args; sets RC and MAXP
+  local proj="$1" n bp; shift
+  ( cd "$proj" && lake clean >/dev/null 2>&1 )
+  MAXP=0
+  "$LM" build -C "$proj" "$@" >/dev/null 2>&1 &
+  bp=$!
+  while kill -0 "$bp" 2>/dev/null; do
+    n=$(pgrep -f "$proj/Sl/M[0-9]+\.lean" | wc -l)
+    [ "$n" -gt "$MAXP" ] && MAXP=$n
+    sleep 0.1
+  done
+  wait "$bp"; RC=$?
+}
+
+ps_field() {  # $1 = memo, $2 = column -> that column of the job with that memo
+  "$LM" ps 2>/dev/null | awk -v m="$1" -v c="$2" '$8 == m {print $c}'
+}
+
+wait_for_memo() {  # $1 = memo; echo its leanman-id once it shows in ps
+  local id="" _
+  for _ in $(seq 1 100); do
+    id=$(ps_field "$1" 1)
+    [ -n "$id" ] && break
+    sleep 0.1
+  done
+  printf '%s\n' "$id"
+}
+
+test_memory() {
+  local tc="$1" M="$TMP/memory"
+  export LEANMAN_HOME="$M/home"
+  mkdir -p "$LEANMAN_HOME" "$M/w" "$M/fakebin"
+  echo "== memory ($tc, slice $LEANMAN_SLICE)"
+  write_sleepers "$M/sl" "$tc" 8 1500
+  write_sleepers "$M/sl2" "$tc" 4 1500
+  write_hog "$M/hog" "$tc"
+  printf '%s\n' "$HOG_LEAN" > "$M/w/hog.lean"
+  printf 'theorem t_ok : 1 + 1 = 2 := rfl\n' > "$M/w/ok.lean"
+  # stands in for the codex sandbox, where no user bus can be reached
+  printf '#!/bin/sh\necho "Failed to connect to bus: Operation not permitted" >&2\nexit 1\n' > "$M/fakebin/systemd-run"
+  chmod +x "$M/fakebin/systemd-run"
+  local CG=""
+  systemd-run --user --scope --quiet --collect --slice="$LEANMAN_SLICE" true 2>/dev/null && CG=1
+  [ -n "$CG" ] || echo "   note: no user systemd here; cgroup tests skipped"
+
+  # -j: Lake 4.30 has no -j; leanman gives it LEAN_NUM_THREADS
+  max_parallel "$M/sl" -j 2
+  [ "$RC" = 0 ] && [ "$MAXP" -le 2 ] && [ "$MAXP" -ge 1 ] && ok "-j 2: at most 2 lean at once ($MAXP seen), build green" \
+    || bad "-j 2: at most 2 lean at once" "exit $RC, $MAXP seen"
+  LEANMAN_BUILD_JOBS=3 max_parallel "$M/sl"
+  [ "$RC" = 0 ] && [ "$MAXP" -le 3 ] && ok "LEANMAN_BUILD_JOBS=3: at most 3 lean at once ($MAXP seen)" \
+    || bad "LEANMAN_BUILD_JOBS=3: at most 3 lean at once" "exit $RC, $MAXP seen"
+  max_parallel "$M/sl" -j 0
+  [ "$RC" = 0 ] && [ "$MAXP" -ge 5 ] && ok "-j 0: Lake's own parallelism ($MAXP seen)" \
+    || bad "-j 0: Lake's own parallelism" "exit $RC, $MAXP seen"
+  expect_rc "-j with a non-number -> 3" 3 "$LM" build -C "$M/sl" -j many
+
+  # build slots, machine-wide: a second build waits, then runs by itself
+  ( cd "$M/sl" && lake clean >/dev/null 2>&1 ); ( cd "$M/sl2" && lake clean >/dev/null 2>&1 )
+  local a b ra rb st t0 ta tb
+  t0=$(now_ms)
+  LEANMAN_BUILD_SLOTS=1 "$LM" build -C "$M/sl" -j 8 -m slotA >/dev/null 2>&1 & a=$!
+  wait_for_memo slotA >/dev/null
+  LEANMAN_BUILD_SLOTS=1 "$LM" build -C "$M/sl2" -j 8 -m slotB >/dev/null 2>&1 & b=$!
+  wait_for_memo slotB >/dev/null; sleep 0.5
+  st=$(ps_field slotB 6)
+  [ "$st" = wait-slot ] && ok "LEANMAN_BUILD_SLOTS=1: the second build waits (wait-slot)" \
+    || bad "LEANMAN_BUILD_SLOTS=1: the second build waits" "state '$st'"
+  "$LM" ps 2>/dev/null | grep -q 'build slots of this machine are taken' \
+    && ok "ps says why it waits" || bad "ps says why it waits"
+  wait "$a"; ra=$?; ta=$(now_ms)
+  wait "$b"; rb=$?; tb=$(now_ms)
+  [ "$ra" = 0 ] && [ "$rb" = 0 ] && [ "$tb" -gt "$ta" ] && ok "both builds green, the second after the first" \
+    || bad "both builds green, the second after the first" "A $ra at $((ta - t0)) ms, B $rb at $((tb - t0)) ms"
+
+  # reserve: a build waits for memory, shows it, and dies to leanman kill
+  local id w
+  LEANMAN_BUILD_RESERVE=999999999 "$LM" build -C "$M/sl" -m waitmem >/dev/null 2>&1 & w=$!
+  id=$(wait_for_memo waitmem); sleep 1
+  st=$(ps_field waitmem 6)
+  [ "$st" = wait-mem ] && ok "LEANMAN_BUILD_RESERVE: the build waits for memory (wait-mem)" \
+    || bad "LEANMAN_BUILD_RESERVE: the build waits for memory" "state '$st'"
+  "$LM" kill "$id" >/dev/null 2>&1
+  wait "$w"; RC=$?
+  case "$RC" in 143|137) ok "a waiting build dies to leanman kill ($RC)" ;; *) bad "a waiting build dies to leanman kill" "exit $RC" ;; esac
+
+  # the budget, enforced by the kernel through the slice
+  if [ -n "$CG" ]; then
+    run env LEANMAN_TOTAL_MEMORY=600 "$LM" build -C "$M/hog"
+    [ "$RC" = 137 ] && printf '%s' "$OUT$ERR" | grep -q 'all leanman jobs together reached 600 MB' \
+      && ok "[cgroup] build over LEANMAN_TOTAL_MEMORY -> 137, with the reason" \
+      || bad "[cgroup] build over LEANMAN_TOTAL_MEMORY -> 137" "exit $RC :: $(printf '%s' "$OUT$ERR" | grep killed | head -1)"
+    printf '%s' "$OUT$ERR" | grep -q 'rerun with a lower -j' && ok "[cgroup] ... and says what to do" \
+      || bad "[cgroup] ... and says what to do"
+    run env LEANMAN_BUILD_MEMORY=500 "$LM" build -C "$M/hog"
+    [ "$RC" = 137 ] && printf '%s' "$OUT$ERR" | grep -q 'its own limit of 500 MB (LEANMAN_BUILD_MEMORY)' \
+      && ok "[cgroup] build over LEANMAN_BUILD_MEMORY -> 137" \
+      || bad "[cgroup] build over LEANMAN_BUILD_MEMORY -> 137" "exit $RC"
+    run env LEANMAN_TOTAL_MEMORY=600 LEANMAN_MEMORY=0 "$LM" check -C "$M/hog" --json "$M/w/hog.lean"
+    expect_json "[cgroup] check over the budget -> killed / 137 / memory" \
+      '(d["verdict"], d["exit"], d.get("reason"))' "('killed', 137, 'memory')"
+    run "$LM" exec --memory 300 -- python3 -c 'x = bytearray(1 << 30); print("not stopped")'
+    [ "$RC" = 137 ] && ! printf '%s' "$OUT" | grep -q 'not stopped' && ok "[cgroup] exec --memory 300 -> 137" \
+      || bad "[cgroup] exec --memory 300 -> 137" "exit $RC"
+  fi
+
+  # the same limits where there is no cgroup: the job watchdog
+  run env PATH="$M/fakebin:$PATH" LEANMAN_TOTAL_MEMORY=600 "$LM" build -C "$M/hog"
+  [ "$RC" = 137 ] && printf '%s' "$OUT$ERR" | grep -q 'more than 600 MB (LEANMAN_TOTAL_MEMORY)' \
+    && ok "[no cgroup] watchdog stops a build over LEANMAN_TOTAL_MEMORY -> 137" \
+    || bad "[no cgroup] watchdog stops a build over LEANMAN_TOTAL_MEMORY -> 137" "exit $RC :: $(printf '%s' "$OUT$ERR" | grep -E 'killed|cgroup' | head -2 | tr '\n' ' ')"
+  printf '%s' "$OUT$ERR" | grep -q 'no cgroup budget here' && ok "[no cgroup] the build says it has no cgroup" \
+    || bad "[no cgroup] the build says it has no cgroup"
+  run env PATH="$M/fakebin:$PATH" LEANMAN_BUILD_MEMORY=500 "$LM" build -C "$M/hog"
+  [ "$RC" = 137 ] && printf '%s' "$OUT$ERR" | grep -q '(LEANMAN_BUILD_MEMORY)' \
+    && ok "[no cgroup] watchdog stops a build over LEANMAN_BUILD_MEMORY -> 137" \
+    || bad "[no cgroup] watchdog stops a build over LEANMAN_BUILD_MEMORY -> 137" "exit $RC"
+  expect_rc "[no cgroup] checks still work" 0 env PATH="$M/fakebin:$PATH" "$LM" check -C "$M/sl" "$M/w/ok.lean"
+  expect_rc "[no cgroup] builds still work" 0 env PATH="$M/fakebin:$PATH" "$LM" build -C "$M/sl"
+  run env LEANMAN_TOTAL_MEMORY=0 "$LM" doctor -C "$M/sl"
+  printf '%s' "$OUT" | grep -q 'memory budget  off' && ok "LEANMAN_TOTAL_MEMORY=0 turns the budget off (doctor)" \
+    || bad "LEANMAN_TOTAL_MEMORY=0 turns the budget off (doctor)" "$(printf '%s' "$OUT" | grep 'memory budget')"
+
+  # memory pressure: the largest build / exec is stopped after 6 s
+  printf 'some avg10=95.00 avg60=0.00 avg300=0.00 total=1\nfull avg10=95.00 avg60=0.00 avg300=0.00 total=1\n' > "$M/psi"
+  local t1
+  t0=$(now_ms)
+  run env LEANMAN_PSI_FILE="$M/psi" "$LM" exec -- sleep 30
+  t1=$(now_ms)
+  [ "$RC" = 137 ] && printf '%s' "$ERR" | grep -q 'running out of memory' && [ $((t1 - t0)) -ge 6000 ] \
+    && [ $((t1 - t0)) -lt 15000 ] && ok "pressure >= LEANMAN_PSI_KILL for 6 s stops the exec ($((t1 - t0)) ms)" \
+    || bad "pressure >= LEANMAN_PSI_KILL for 6 s stops the exec" "exit $RC after $((t1 - t0)) ms"
+  rm -f "$LEANMAN_HOME/watchdog.last"
+  run env LEANMAN_PSI_FILE="$M/psi" LEANMAN_PSI_KILL=0 "$LM" exec -- sleep 8
+  [ "$RC" = 0 ] && ok "LEANMAN_PSI_KILL=0 turns the pressure stop off" \
+    || bad "LEANMAN_PSI_KILL=0 turns the pressure stop off" "exit $RC"
+
+  # exec: exit status, timeout, ps, kill
+  run "$LM" exec -- python3 -c 'import sys; print("out"); sys.exit(7)'
+  [ "$RC" = 7 ] && [ "$OUT" = out ] && ok "exec passes the command's status (7) and output" \
+    || bad "exec passes the command's status and output" "exit $RC, out '$OUT'"
+  expect_rc "exec --timeout 1 -> 124" 124 "$LM" exec --timeout 1 -- sleep 5
+  expect_rc "exec without a command -> 3" 3 "$LM" exec --
+  "$LM" exec -m "execps-$$" -- sleep 30 >/dev/null 2>&1 & w=$!
+  id=$(wait_for_memo "execps-$$")
+  [ -n "$id" ] && [ "$(ps_field "execps-$$" 2)" = exec ] && ok "exec shows in ps as kind exec" \
+    || bad "exec shows in ps as kind exec"
+  "$LM" kill "$id" >/dev/null 2>&1
+  wait "$w"; RC=$?
+  case "$RC" in 143|137) ok "exec dies to leanman kill ($RC)" ;; *) bad "exec dies to leanman kill" "exit $RC" ;; esac
+
+  # ps: MEM and STATE, and a line about the machine
+  run "$LM" ps
+  printf '%s' "$ERR" | grep -q '^machine: .* available' && ok "ps prints a line about the machine" \
+    || bad "ps prints a line about the machine" "$ERR"
 }
 
 # ---- share / unshare / clean: the read-only package store -----------------
@@ -623,6 +824,7 @@ fi
 echo "leanman under test: $LM ($("$LM" version))"
 for tc in "${TOOLCHAINS[@]}"; do test_toolchain "$tc"; done
 test_shared "${TOOLCHAINS[0]}"
+test_memory "${TOOLCHAINS[0]}"
 
 echo
 echo "passed $pass, failed $fail"

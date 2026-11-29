@@ -11,7 +11,7 @@
 
 ## 解こうとしている問題
 
-複数エージェントが同時に Lean の証明を進めると、性質の違う 5 つの壁に当たります。
+複数エージェントが同時に Lean の証明を進めると、性質の違う 6 つの壁に当たります。
 各問題の直下に、leanman での解決法を示します。
 
 1. **Q1. 同じ project への複数の `lake build` は並行実行できない。** 1 回の build
@@ -81,6 +81,25 @@
      worktree では最初の build の前に `leanman share` を実行すれば、何も
      ダウンロードせずにストアへリンクされます。
 
+6. **Q6. 複数の worktree の build が重なると、マシンごと止まる。** worktree は
+   それぞれ別の project なのでロックも別です。Lake 4.30 には `-j` がなく、準備の
+   できた module ごとに lean を起動し、`native_decide` を含む module は 1 本で数 GB
+   に達します。2026-11-29 には 3 つの build が同時に走り、31 GB の WSL マシンで RAM
+   27.5 GB と swap 6.7 GB を使いました。全体が 10〜20 倍遅くなったまま 2 時間続き、
+   最後に VM が止まりました。
+
+   - **A6. メモリの予算と、build の数・並列数の上限を leanman が持つ。** 直接実行
+     する check、build、setup、`leanman exec` はすべて専用の cgroup scope で動き、
+     その親の slice には `LEANMAN_TOTAL_MEMORY`（既定は RAM の 70%）の上限と swap
+     禁止を設定します。leanman のジョブが上限に達すると、カーネルはマシンではなく
+     ジョブの process を 1 つ止めます。build はさらに、マシン全体で
+     `LEANMAN_BUILD_SLOTS`（既定 2）個の枠を 1 つ取り、空きメモリが
+     `LEANMAN_BUILD_RESERVE`（既定 4 GB）以上になるまで待ち、同時に動かす lean を
+     `-j`（既定 4）本に抑えます。Lake 4.30 に `-j` がないので、`LEAN_NUM_THREADS`
+     で抑えます。cgroup が作れない場所（codex のサンドボックス）では watchdog が同じ
+     上限を守り、メモリ圧力が続くと最大の build を止めます。メモリを理由に止めた
+     ジョブは終了コード 137 で、どの上限に達したかを表示します。
+
 ## バックエンドの使い分け
 
 既定は `auto` です。通常は何も付けず、`leanman check` に選ばせます。
@@ -142,6 +161,16 @@ import は「位置が不正」として拒否されます。また `import Math
 が失敗し、その失敗は報告されません。どちらも green のファイルを error にします（起動中
 の server で実測）。leanman はこの 2 つの形を見分け、該当するファイルは `lean` で検査し、
 `--backend kimina` の指定時は拒否します。
+
+**なぜメモリの上限を Lake の外に置くのか。** Lake 4.30 にはジョブ数を制限する
+手段がなく、project ごとのロックは複数の worktree を覆いません。そこで lean の
+本数は外から決め（`LEAN_NUM_THREADS` が Lake 自身の task pool を制限します。準備の
+できた module 12 個で、指定なしは 12 本同時、4 を指定すると 4 本でした）、build
+の数はマシン全体の枠で、メモリは cgroup で抑えます。cgroup はユーザー空間の
+process がすべて止まっていてもカーネルが守ります。本数や build 数だけでは足りず
+（build 1 つで約 21 GB に達しました）、RSS で測るのも不十分です。RSS は mmap した
+olean を process ごとに数え、swap に出た分を数えません。leanman は RssAnon +
+VmSwap で測ります。
 
 **なぜ snapshot に manifest を付けるのか。** `lean --incr-load` は、
 `lean --incr-header-save` が保存した状態から検査を始めます。その状態は、作成時に
@@ -213,7 +242,9 @@ Lean 4.36.0-rc2（2026 年 11 月）と比べた結果です。leanman は本家
 `tests/run.sh` は、インストール済みの toolchain ごとに使い捨ての project を build し、
 専用の `LEANMAN_HOME` で回帰テストを実行します。対象は verdict、テキスト出力と JSON
 出力、timeout、メモリ上限、kill、および incr backend の作成、再利用、並行実行、
-追い出し、古い snapshot と壊れた snapshot の扱いです。kimina の client は小さな
+追い出し、古い snapshot と壊れた snapshot の扱い、さらにメモリの上限として
+`-j`、build の枠、開始前の空きメモリ待ち、cgroup の予算、cgroup がない場合の
+watchdog、圧力による停止、`exec` です（テスト専用の cgroup slice で実行します）。kimina の client は小さな
 スタブ server に対して実行し、worker は bubblewrap（project は読み取り専用、network
 なし）で再現します。toolchain 1 つにつき約 30 秒かかります。共有ストアは、Mathlib
 の代わりのローカル git リポジトリで検査します。対象は share、variant、ダウンロード
