@@ -449,6 +449,16 @@ HOG_LEAN='def hog : Nat → Array (Array Nat) → IO Nat
 
 #eval hog 60 #[]'
 
+# a hog next to a module that sleeps 20 s: does the build wait for the sleeper?
+write_mix() {  # $1 = project dir, $2 = toolchain, $3 = ms the Slow module sleeps (20000)
+  mkdir -p "$1/Mix"
+  printf '%s\n' "$2" > "$1/lean-toolchain"
+  printf 'name = "mix"\ndefaultTargets = ["Mix"]\n\n[[lean_lib]]\nname = "Mix"\n' > "$1/lakefile.toml"
+  printf 'import Mix.Big\nimport Mix.Slow\n' > "$1/Mix.lean"
+  printf '%s\n' "$HOG_LEAN" > "$1/Mix/Big.lean"
+  printf '#eval IO.sleep %s\ndef Mix.slow : Nat := 1\n' "${3:-20000}" > "$1/Mix/Slow.lean"
+}
+
 write_hog() {  # $1 = project dir, $2 = toolchain
   mkdir -p "$1/Hog"
   printf '%s\n' "$2" > "$1/lean-toolchain"
@@ -494,6 +504,8 @@ test_memory() {
   write_sleepers "$M/sl" "$tc" 8 1500
   write_sleepers "$M/sl2" "$tc" 4 1500
   write_hog "$M/hog" "$tc"
+  write_mix "$M/mix" "$tc"
+  write_mix "$M/mixlong" "$tc" 60000
   printf '%s\n' "$HOG_LEAN" > "$M/w/hog.lean"
   printf 'theorem t_ok : 1 + 1 = 2 := rfl\n' > "$M/w/ok.lean"
   # stands in for the codex sandbox, where no user bus can be reached
@@ -556,6 +568,33 @@ test_memory() {
     [ "$RC" = 137 ] && printf '%s' "$OUT$ERR" | grep -q 'its own limit of 500 MB (LEANMAN_BUILD_MEMORY)' \
       && ok "[cgroup] build over LEANMAN_BUILD_MEMORY -> 137" \
       || bad "[cgroup] build over LEANMAN_BUILD_MEMORY -> 137" "exit $RC"
+    # the first lean stopped for memory ends the build at once, not after the
+    # 60 s module. How long the kernel takes to stop the hog varies (4-16 s
+    # measured), so the bound is far from both. --keep-going lets Lake finish
+    # the other modules first.
+    local tb0 tb1 kg st
+    tb0=$(now_ms)
+    run env LEANMAN_TOTAL_MEMORY=600 "$LM" build -C "$M/mixlong" -j 2
+    tb1=$(now_ms)
+    [ "$RC" = 137 ] && [ $((tb1 - tb0)) -lt 40000 ] \
+      && printf '%s' "$OUT$ERR" | grep -q 'leanman stopped the rest of the build' \
+      && ! printf '%s' "$OUT$ERR" | grep -q 'Built Mix.Slow' \
+      && ok "[cgroup] the first lean stopped for memory ends the build at once ($((tb1 - tb0)) ms)" \
+      || bad "[cgroup] the first lean stopped for memory ends the build at once" "exit $RC after $((tb1 - tb0)) ms"
+    ( cd "$M/mix" && lake clean >/dev/null 2>&1 )
+    tb0=$(now_ms)
+    LEANMAN_TOTAL_MEMORY=600 "$LM" build -C "$M/mix" -j 2 --keep-going -m keepgo > "$M/kg.out" 2>&1 & kg=$!
+    st=""
+    for _ in $(seq 1 150); do
+      st=$(ps_field keepgo 6); [ "$st" = oom ] && break; sleep 0.2
+    done
+    [ "$st" = oom ] && ok "[cgroup] --keep-going: ps shows STATE oom while Lake goes on" \
+      || bad "[cgroup] --keep-going: ps shows STATE oom while Lake goes on" "state '$st'"
+    wait "$kg"; RC=$?; tb1=$(now_ms)
+    [ "$RC" = 137 ] && [ $((tb1 - tb0)) -ge 20000 ] && grep -q 'Built Mix.Slow' "$M/kg.out" \
+      && grep -q 'Lake goes on with the modules' "$M/kg.out" \
+      && ok "[cgroup] --keep-going: the other module is built, then exit 137 ($((tb1 - tb0)) ms)" \
+      || bad "[cgroup] --keep-going: the other module is built, then exit 137" "exit $RC after $((tb1 - tb0)) ms"
     run env LEANMAN_TOTAL_MEMORY=600 LEANMAN_MEMORY=0 "$LM" check -C "$M/hog" --json "$M/w/hog.lean"
     expect_json "[cgroup] check over the budget -> killed / 137 / memory" \
       '(d["verdict"], d["exit"], d.get("reason"))' "('killed', 137, 'memory')"
@@ -613,6 +652,53 @@ test_memory() {
   run "$LM" ps
   printf '%s' "$ERR" | grep -q '^machine: .* available' && ok "ps prints a line about the machine" \
     || bad "ps prints a line about the machine" "$ERR"
+  if [ -n "$CG" ]; then
+    printf '%s' "$ERR" | grep -q '^leanman budget: .* GB used by jobs, plus .* GB page cache' \
+      && ok "[cgroup] ps shows the jobs' memory apart from the page cache" \
+      || bad "[cgroup] ps shows the jobs' memory apart from the page cache" "$ERR"
+  fi
+
+  # ps MEM: in MB below 1 GB, and never empty while a job's short children
+  # come and go (a process that ends during the scan made it empty before)
+  local mem et_ bad_rows=0 i
+  "$LM" exec -m "mb50-$$" -- python3 -c 'import time; b = b"x" * (50 << 20); time.sleep(30)' >/dev/null 2>&1 & w=$!
+  "$LM" exec -m "churn-$$" -- bash -c 'while :; do sleep 0.05; done' >/dev/null 2>&1 & w2=$!
+  wait_for_memo "churn-$$" >/dev/null; wait_for_memo "mb50-$$" >/dev/null; sleep 1
+  mem=$(ps_field "mb50-$$" 5)
+  case "$mem" in
+    *M) [ "${mem%M}" -ge 45 ] && [ "${mem%M}" -le 150 ] && ok "ps MEM is in MB below 1 GB ($mem for 50 MB)" \
+          || bad "ps MEM is in MB below 1 GB" "'$mem' for 50 MB" ;;
+    *) bad "ps MEM is in MB below 1 GB" "'$mem' for 50 MB" ;;
+  esac
+  for i in $(seq 1 15); do
+    mem=$(ps_field "churn-$$" 5); et_=$(ps_field "churn-$$" 4)
+    printf '%s' "$mem" | grep -Eq '^[0-9.]+[MG]$' && printf '%s' "$et_" | grep -Eq '^[0-9]+s$' \
+      || bad_rows=$((bad_rows + 1))
+  done
+  [ "$bad_rows" = 0 ] && ok "ps MEM and ELAPSED stay filled while children come and go (15 looks)" \
+    || bad "ps MEM and ELAPSED stay filled while children come and go" "$bad_rows of 15 rows without them"
+  "$LM" kill "$(ps_field "mb50-$$" 1)" >/dev/null 2>&1; "$LM" kill "$(ps_field "churn-$$" 1)" >/dev/null 2>&1
+  wait "$w" "$w2" 2>/dev/null
+
+  # a build has no time limit unless LEANMAN_BUILD_TIMEOUT asks for one
+  local tid tpids w2 e d
+  ( cd "$M/mix" && lake clean >/dev/null 2>&1 )
+  "$LM" build -C "$M/mix" -m "notmo-$$" Mix.Slow >/dev/null 2>&1 & w=$!
+  tid=$(wait_for_memo "notmo-$$"); sleep 1
+  tpids=$(for e in /proc/[0-9]*/environ; do
+            { tr '\0' '\n' < "$e"; } 2>/dev/null | grep -qx "LEANMAN_ID=$tid" || continue
+            d=${e%/environ}; [ "$(cat "$d/comm" 2>/dev/null)" = timeout ] && echo "${d#/proc/}"
+          done)
+  [ -n "$tid" ] && [ -z "$tpids" ] && ok "a build runs without a time limit by default" \
+    || bad "a build runs without a time limit by default" "id '$tid', timeout pids '$tpids'"
+  "$LM" kill "$tid" >/dev/null 2>&1; wait "$w" 2>/dev/null
+  ( cd "$M/mix" && lake clean >/dev/null 2>&1 )
+  t0=$(now_ms)
+  run env LEANMAN_BUILD_TIMEOUT=3 "$LM" build -C "$M/mix" Mix.Slow
+  t1=$(now_ms)
+  [ "$RC" = 124 ] && [ $((t1 - t0)) -lt 18000 ] && printf '%s' "$ERR" | grep -q 'TIMED OUT after 3s' \
+    && ok "LEANMAN_BUILD_TIMEOUT=3 stops a build -> 124 ($((t1 - t0)) ms)" \
+    || bad "LEANMAN_BUILD_TIMEOUT=3 stops a build -> 124" "exit $RC after $((t1 - t0)) ms"
 }
 
 # ---- share / unshare / clean: the read-only package store -----------------

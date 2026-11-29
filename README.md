@@ -66,7 +66,9 @@ Several agents proving Lean lemmas at the same time hit six distinct walls.
   processes, via `LEAN_NUM_THREADS` because Lake 4.30 has no `-j`. Where no
   cgroup can be made (the codex sandbox) a watchdog applies the same limits,
   and sustained memory pressure stops the largest build. A job stopped for
-  memory exits 137 and says which limit it hit.
+  memory exits 137 and says which limit it hit; a build ends within 2 s of
+  its first lean stopped, instead of letting Lake go on for hours
+  (`--keep-going` keeps Lake's way).
 - Every job carries a **leanman-id**; `leanman ps` lists them and
   `leanman kill <id>` kills exactly one, from any directory.
 - `leanman share` moves Mathlib and the packages it pins into a **read-only

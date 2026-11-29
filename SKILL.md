@@ -44,7 +44,7 @@ NOT a system PID.
   `--backend incr|kimina|lean` to override the automatic choice. `-m` labels the job
   in `leanman ps` — pass it when several agents run at once.
 
-- **Build (manager only)**: `leanman build [-m MEMO] [-j N] [lake-build-args...]` —
+- **Build (manager only)**: `leanman build [-m MEMO] [-j N] [--keep-going] [lake-build-args...]` —
   wraps `lake build` under an exclusive lock, in one of the machine's build
   slots, inside the memory budget, with at most N lean processes at once
   (default 4). See *Memory* below.
@@ -54,9 +54,12 @@ NOT a system PID.
   job: inside the memory budget, listed by `ps`, stopped by `kill`.
 
 - **List**: `leanman ps` — every running job, globally, with leanman-id, kind,
-  memory (RssAnon + VmSwap), state (`run`, `wait-slot`, `wait-mem`),
-  directory, memo, elapsed time and target, after a line about the machine's
-  free memory, swap and memory pressure.
+  private memory (RssAnon + VmSwap, in MB below 1 GB; the oleans a job reads
+  are not counted, so it is less than RSS), state (`run`, `wait-slot`,
+  `wait-mem`, `oom`), directory, memo, elapsed time and target. Before them,
+  on stderr, a line about the machine's free memory, swap and memory pressure,
+  and one about the budget: what the jobs use, and apart from it the page
+  cache, which the kernel frees before it stops a job.
 
 - **Kill**: `leanman kill <leanman-id>` from ANY directory. Also
   `leanman kill --all`, or `leanman kill` with no argument to kill the jobs
@@ -579,8 +582,14 @@ Waiting jobs are ordinary jobs: `leanman ps` shows why they wait, and
 `leanman kill` stops them.
 
 **What a 137 from a build means.** A process of the build was stopped for
-memory; the message names the limit. The library is not wrong, and modules
-that finished are kept, so the rerun only does the rest. Rerun with a lower
+memory; the message names the limit. Lake on its own would go on with every
+module that does not need the stopped one — for hours, on a build whose
+result is already decided — so leanman stops the rest of the build within
+2 s and exits 137. The library is not wrong, and modules that finished are
+kept, so the rerun only does the rest; modules that were still running lose
+their progress. `--keep-going` lets Lake go on instead: the stop is announced
+as it happens, `ps` shows STATE `oom`, and the build exits 137 when Lake is
+done. Rerun with a lower
 `-j`, or once `leanman ps` shows fewer jobs. Choose `-j` from the module
 peaks: with modules of up to 6 GB, `-j 2` keeps one build near 12 GB.
 
@@ -673,7 +682,7 @@ oleans before every load and rebuilt when they differ.
 ```
 LEANMAN_HOME            state dir            (default /tmp/leanman-<uid>)
 LEANMAN_TIMEOUT         check timeout, secs  (default 300)
-LEANMAN_BUILD_TIMEOUT   build timeout, secs  (default 3600)
+LEANMAN_BUILD_TIMEOUT   build/setup time limit, secs (default 0 = none: how long a build takes depends on the project)
 LEANMAN_BACKEND         auto | incr | kimina | lean (default auto)
 LEANMAN_PROJECT         project root, overrides the recorded default
 LEANMAN_KIMINA_URL      force this endpoint, skipping the project match
